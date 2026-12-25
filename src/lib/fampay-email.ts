@@ -681,7 +681,7 @@ export async function matchPendingDepositsWithVerifiedPayments(
   for (const dep of pendingDeposits) {
     const ref =
       dep.normalizedReference || normalizePaymentReference(dep.referenceCode);
-    if (!ref) continue;
+    if (!ref || ref.length < 10) continue;
 
     const payment = await prisma.verifiedUpiPayment.findFirst({
       where: {

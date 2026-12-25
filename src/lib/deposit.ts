@@ -20,21 +20,36 @@ export function normalizePaymentReference(raw: string): string {
 export function validatePaymentReference(
   rawReference: string,
   method: "UPI" | "CRYPTO"
-): { ok: true; normalized: string; displayRef: string } | { ok: false; error: string } {
-  const displayRef = rawReference.trim();
+):
+  | {
+      ok: true;
+      normalized: string;
+      displayRef: string;
+      eligibleForAutoVerify: boolean;
+    }
+  | { ok: false; error: string } {
+  const displayRef = rawReference.trim().slice(0, 80);
   const normalized = normalizePaymentReference(displayRef);
 
   if (method === "UPI") {
-    if (!/^[A-Z0-9]{10,35}$/.test(normalized)) {
+    const cleanAlphaNum = normalized.replace(/[^A-Z0-9]/g, "");
+    if (cleanAlphaNum.length < 2) {
       return {
         ok: false,
-        error: "Please enter a valid 10–35 character UPI UTR / transaction reference",
+        error: "Please enter your UTR, FamPay TxID, or sender note (at least 2 characters)",
       };
     }
-    if (/^(0+|1+|TEST.*|FAKE.*|DEMO.*|ABCD.*)$/i.test(normalized)) {
-      return { ok: false, error: "Invalid UPI UTR reference" };
-    }
-    return { ok: true, normalized, displayRef };
+    const eligibleForAutoVerify =
+      /^[A-Z0-9]{10,40}$/.test(normalized) &&
+      !/^(0+|1+|TEST.*|FAKE.*|DEMO.*|ABCD.*|NOUTR.*|FAMPAY.*|MANUAL.*)$/i.test(
+        normalized
+      );
+    return {
+      ok: true,
+      normalized: cleanAlphaNum.slice(0, 64),
+      displayRef,
+      eligibleForAutoVerify,
+    };
   }
 
   // CRYPTO (USDT TRC20 TxID is 64 hex chars)
@@ -44,7 +59,7 @@ export function validatePaymentReference(
       error: "Please enter a valid 64-character TRC20 Transaction Hash (TxID)",
     };
   }
-  return { ok: true, normalized, displayRef };
+  return { ok: true, normalized, displayRef, eligibleForAutoVerify: true };
 }
 
 /**
@@ -163,50 +178,76 @@ export async function createDepositRequestSafe(params: {
   feePaise: number;
   displayRef: string;
   normalizedRef: string;
+  eligibleForAutoVerify?: boolean;
   verificationMeta?: Record<string, unknown>;
 }) {
+  const useUniqueRefKey =
+    params.method === "CRYPTO" ||
+    (params.eligibleForAutoVerify ?? params.normalizedRef.length >= 10);
+
   try {
     const created = await prisma.$transaction(async (tx) => {
-      const existing = await tx.depositRequest.findFirst({
-        where: {
-          OR: [
-            { activeReferenceKey: params.normalizedRef },
-            {
-              normalizedReference: params.normalizedRef,
-              status: { in: ["PENDING", "APPROVED"] },
-            },
-          ],
-        },
-        select: { id: true, status: true },
+      const pendingCount = await tx.depositRequest.count({
+        where: { userId: params.userId, status: "PENDING" },
       });
-
-      if (existing) {
+      if (pendingCount >= 10) {
         return {
           ok: false as const,
-          status: 409,
-          existingStatus: existing.status,
+          status: 429,
+          existingStatus: "TOO_MANY_PENDING" as const,
         };
       }
 
-      if (params.method === "UPI") {
-        const claimedUpi = await tx.verifiedUpiPayment.findFirst({
+      if (useUniqueRefKey) {
+        const existing = await tx.depositRequest.findFirst({
           where: {
-            claimedDepositId: { not: null },
             OR: [
-              { utrKey: params.normalizedRef },
-              { transactionIdKey: params.normalizedRef },
+              { activeReferenceKey: params.normalizedRef },
+              {
+                normalizedReference: params.normalizedRef,
+                status: { in: ["PENDING", "APPROVED"] },
+              },
             ],
           },
-          select: { id: true },
+          select: { id: true, status: true },
         });
-        if (claimedUpi) {
+
+        if (existing) {
           return {
             ok: false as const,
             status: 409,
-            existingStatus: "APPROVED",
+            existingStatus: existing.status,
           };
         }
+
+        if (params.method === "UPI") {
+          const claimedUpi = await tx.verifiedUpiPayment.findFirst({
+            where: {
+              claimedDepositId: { not: null },
+              OR: [
+                { utrKey: params.normalizedRef },
+                { transactionIdKey: params.normalizedRef },
+              ],
+            },
+            select: { id: true },
+          });
+          if (claimedUpi) {
+            return {
+              ok: false as const,
+              status: 409,
+              existingStatus: "APPROVED",
+            };
+          }
+        }
       }
+
+      const metaObj = useUniqueRefKey
+        ? params.verificationMeta
+        : {
+            ...(params.verificationMeta || {}),
+            manualReviewOnly: true,
+            reason: "NON_STANDARD_OR_NO_UTR",
+          };
 
       const dep = await tx.depositRequest.create({
         data: {
@@ -216,11 +257,9 @@ export async function createDepositRequestSafe(params: {
           feeAmount: toDecimal(params.feePaise),
           referenceCode: params.displayRef,
           normalizedReference: params.normalizedRef,
-          activeReferenceKey: params.normalizedRef,
+          activeReferenceKey: useUniqueRefKey ? params.normalizedRef : null,
           status: "PENDING",
-          verificationMeta: params.verificationMeta
-            ? JSON.stringify(params.verificationMeta)
-            : null,
+          verificationMeta: metaObj ? JSON.stringify(metaObj) : null,
         },
       });
 
@@ -228,6 +267,13 @@ export async function createDepositRequestSafe(params: {
     });
 
     if (!created.ok) {
+      if (created.existingStatus === "TOO_MANY_PENDING") {
+        return {
+          ok: false as const,
+          status: 429,
+          error: "You already have 10 pending deposit requests awaiting review",
+        };
+      }
       return {
         ok: false as const,
         status: 409,

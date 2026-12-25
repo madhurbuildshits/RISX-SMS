@@ -98,6 +98,7 @@ export async function POST(request: Request) {
       feePaise,
       displayRef: refCheck.displayRef,
       normalizedRef: refCheck.normalized,
+      eligibleForAutoVerify: refCheck.eligibleForAutoVerify,
       verificationMeta,
     });
 
@@ -117,7 +118,11 @@ export async function POST(request: Request) {
       },
     });
 
-    if (method === "UPI" && getFamPayEmailConfig().enabled) {
+    if (
+      method === "UPI" &&
+      refCheck.eligibleForAutoVerify &&
+      getFamPayEmailConfig().enabled
+    ) {
       await syncAndAutoApproveFamPayDeposits({ maxFetch: 15 }).catch(() => ({
         fetched: 0,
         approved: 0,
@@ -137,6 +142,19 @@ export async function POST(request: Request) {
           },
           { status: 201 }
         );
+      }
+      if (refreshed && !refreshed.verificationMeta) {
+        await prisma.depositRequest
+          .update({
+            where: { id: created.deposit.id },
+            data: {
+              verificationMeta: JSON.stringify({
+                famPayChecked: true,
+                famPayMatched: false,
+              }),
+            },
+          })
+          .catch(() => {});
       }
     }
 

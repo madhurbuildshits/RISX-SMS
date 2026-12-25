@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import { X, Copy, Volume2, Wallet, Check, Download, ExternalLink, QrCode } from "lucide-react";
 import { formatMoney } from "@/lib/currency";
 import { buildUpiPaymentUri, generateQrDataUrl } from "@/lib/payment-qr";
@@ -23,6 +24,7 @@ export function DepositModal({
   config: PublicConfig;
   onSubmitted: () => void;
 }) {
+  const router = useRouter();
   const { showToast } = useToast();
   const [method, setMethod] = useState<"UPI" | "CRYPTO">("UPI");
   const [amount, setAmount] = useState<number>(100);
@@ -83,7 +85,13 @@ export function DepositModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ method, amount, referenceCode }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showToast("Session expired — please sign in again", "error");
+        onClose();
+        router.replace("/login");
+        return;
+      }
       if (!res.ok) {
         showToast(data.error || "Failed to submit deposit", "error");
         return;
@@ -91,7 +99,7 @@ export function DepositModal({
       showToast(
         data.autoApproved
           ? "Payment verified & funds credited instantly!"
-          : "Deposit request submitted for approval",
+          : "Deposit submitted! Sent to admin for manual approval.",
         "success"
       );
       setReferenceCode("");
@@ -272,14 +280,20 @@ export function DepositModal({
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium" style={{ color: "var(--fg-2)" }}>
-              {method === "UPI" ? "UTR / reference number" : "Transaction hash (TXID)"}
+              {method === "UPI"
+                ? "UTR / FamPay TxID / Sender Note"
+                : "Transaction hash (TXID)"}
             </label>
             <input
               type="text"
               required
               value={referenceCode}
               onChange={(e) => setReferenceCode(e.target.value)}
-              placeholder={method === "UPI" ? "434219876543" : "Paste TRC20 TXID"}
+              placeholder={
+                method === "UPI"
+                  ? "UTR, FMPIB..., or sender name if no UTR shown"
+                  : "Paste TRC20 TXID"
+              }
               className="w-full px-3.5 h-10 rounded-lg border text-sm font-mono outline-none"
               style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)", color: "var(--fg)" }}
             />

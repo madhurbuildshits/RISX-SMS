@@ -18,12 +18,14 @@ const SENSITIVE_NO_STORE_PREFIXES = [
   "/api/affiliate",
   "/api/dashboard",
   "/api/telegram",
+  "/api/deposits",
   "/api/health",
 ];
 
 const CSRF_EXEMPT_PREFIXES = [
   "/api/telegram/webhook",
   "/api/telegram/poll-orders",
+  "/api/deposits/verify-fampay",
   "/stubs/handler_api.php",
 ];
 

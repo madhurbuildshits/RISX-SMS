@@ -60,6 +60,12 @@ export async function GET(request: NextRequest) {
       : { ok: false, error: res.message };
   }
 
+  const sortedDeposits = [...deposits].sort((a, b) => {
+    if (a.status === "PENDING" && b.status !== "PENDING") return -1;
+    if (a.status !== "PENDING" && b.status === "PENDING") return 1;
+    return b.createdAt.getTime() - a.createdAt.getTime();
+  });
+
   return NextResponse.json(
     {
       config: {
@@ -96,7 +102,7 @@ export async function GET(request: NextRequest) {
         grossRevenue: round2(decimalToNumber(orderAgg._sum.sellPrice ?? 0)),
         upstreamCost: round2(decimalToNumber(orderAgg._sum.upstreamPrice ?? 0)),
       },
-      deposits: deposits.map((d) => ({
+      deposits: sortedDeposits.map((d) => ({
         ...d,
         amount: decimalToNumber(d.amount),
         feeAmount: decimalToNumber(d.feeAmount),

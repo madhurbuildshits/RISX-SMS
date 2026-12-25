@@ -190,12 +190,22 @@ describe("3. Monetary precision and deposit reference validation", () => {
     assert.equal(isValidMoneyInput(Number.NaN).ok, false);
   });
 
-  it("normalizes and validates UPI UTR and Crypto TRC20 references strictly", () => {
+  it("normalizes and validates UPI UTR, FamPay manual notes, and Crypto TRC20 references", () => {
     assert.equal(normalizePaymentReference(" utr-4123 9988 7766 "), "UTR412399887766");
 
-    assert.equal(validatePaymentReference("412399887766", "UPI").ok, true);
-    assert.equal(validatePaymentReference("test", "UPI").ok, false);
-    assert.equal(validatePaymentReference("000000000000", "UPI").ok, false);
+    const std = validatePaymentReference("412399887766", "UPI");
+    assert.equal(std.ok, true);
+    if (std.ok) assert.equal(std.eligibleForAutoVerify, true);
+
+    const famNoUtr = validatePaymentReference("No UTR FamPay", "UPI");
+    assert.equal(famNoUtr.ok, true);
+    if (famNoUtr.ok) assert.equal(famNoUtr.eligibleForAutoVerify, false);
+
+    const dummyTest = validatePaymentReference("000000000000", "UPI");
+    assert.equal(dummyTest.ok, true);
+    if (dummyTest.ok) assert.equal(dummyTest.eligibleForAutoVerify, false);
+
+    assert.equal(validatePaymentReference("x", "UPI").ok, false);
 
     const validTx = "a".repeat(64);
     assert.equal(validatePaymentReference(validTx, "CRYPTO").ok, true);

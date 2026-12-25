@@ -1140,6 +1140,7 @@ async function handleStatefulInput(
       feePaise,
       displayRef: refCheck.displayRef,
       normalizedRef: refCheck.normalized,
+      eligibleForAutoVerify: refCheck.eligibleForAutoVerify,
     });
 
     if (!created.ok) {
@@ -1154,7 +1155,11 @@ async function handleStatefulInput(
     await setUserState(user.id, null);
 
     let autoApproved = false;
-    if (deposit.method === "UPI" && getFamPayEmailConfig().enabled) {
+    if (
+      deposit.method === "UPI" &&
+      refCheck.eligibleForAutoVerify &&
+      getFamPayEmailConfig().enabled
+    ) {
       await syncAndAutoApproveFamPayDeposits({ maxFetch: 15 }).catch(() => ({
         fetched: 0,
         approved: 0,

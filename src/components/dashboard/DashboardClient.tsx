@@ -204,6 +204,10 @@ export function DashboardClient() {
   const loadOrders = useCallback(
     async (sync = false) => {
       const res = await fetch(`/api/orders${sync ? "?sync=1" : ""}`);
+      if (res.status === 401) {
+        router.replace("/login");
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       const list: OrderRecord[] = data.orders || [];
@@ -223,7 +227,7 @@ export function DashboardClient() {
         setUser((u) => (u ? { ...u, balance: data.balance } : u));
       }
     },
-    [showToast]
+    [router, showToast]
   );
 
   useEffect(() => {

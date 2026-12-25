@@ -60,6 +60,7 @@ interface AdminOverview {
     feeAmount: number;
     referenceCode: string;
     status: string;
+    verificationMeta?: string | null;
     createdAt: string;
     user: { name: string; email: string };
   }>;
@@ -920,6 +921,15 @@ export default function AdminPage() {
                       Ref <code>{d.referenceCode}</code> ·{" "}
                       {new Date(d.createdAt).toLocaleString()}
                     </div>
+                    {d.status === "PENDING" && d.verificationMeta && (
+                      <div className="text-[11px] mt-0.5" style={{ color: "var(--amber, #f59e0b)" }}>
+                        {d.verificationMeta.includes("famPayAmountMismatch")
+                          ? "FamApp amount mismatch — check email manually"
+                          : d.verificationMeta.includes("manualReviewOnly")
+                            ? "Non-standard / no-UTR FamPay note — manual review"
+                            : "No automatic FamApp email match — manual review"}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     {d.status === "PENDING" ? (
