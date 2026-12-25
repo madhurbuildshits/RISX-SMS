@@ -1,26 +1,53 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getSessionUser, hashPassword } from "@/lib/auth";
+import { hashPassword, requireAdminSession } from "@/lib/auth";
+import { readJsonBodyWithLimit, verifyCsrfRequest } from "@/lib/csrf";
+import { validatePasswordStrength } from "@/lib/password";
 import { prisma } from "@/lib/prisma";
 import { buildResetUrl, createPasswordResetToken } from "@/lib/password-reset";
 import { sendTelegramPasswordReset } from "@/lib/telegram";
+import { logSecurityEvent } from "@/lib/audit";
 
 function generateTempPassword(): string {
-  const raw = crypto.randomBytes(9).toString("base64url");
-  return `Risx@${raw.slice(0, 8)}`;
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnopqrstuvwxyz";
+  const digits = "23456789";
+  const symbols = "@#$%&*!";
+  const all = upper + lower + digits + symbols;
+  const pick = (pool: string) => pool[crypto.randomInt(0, pool.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  for (let i = 0; i < 10; i++) {
+    chars.push(pick(all));
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
 }
 
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const admin = await getSessionUser();
-  if (!admin || admin.role !== "ADMIN") {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  const csrfErr = verifyCsrfRequest(request, { requireJsonContentType: true });
+  if (csrfErr) return csrfErr;
+
+  const adminCheck = await requireAdminSession();
+  if (!adminCheck.ok) return adminCheck.response;
+  const admin = adminCheck.ctx.user;
 
   const { id } = await params;
-  const body = await request.json().catch(() => ({}));
+  if (!id || id.length > 64) {
+    return NextResponse.json({ error: "Invalid user ID" }, { status: 400 });
+  }
+
+  const bodyRes = await readJsonBodyWithLimit<{ mode?: unknown; password?: unknown }>(
+    request,
+    8192
+  );
+  if (!bodyRes.ok) return bodyRes.response;
+  const body = bodyRes.data;
   const mode = body.mode === "link" ? "link" : "temp_password";
 
   const target = await prisma.user.findUnique({
@@ -33,11 +60,18 @@ export async function POST(
 
   if (mode === "link") {
     const rawToken = await createPasswordResetToken(target.id);
-    const resetUrl = buildResetUrl(request.nextUrl.origin, rawToken);
+    const resetUrl = buildResetUrl(undefined, rawToken);
     const sentViaTelegram = await sendTelegramPasswordReset({
       telegramId: target.telegramId,
       name: target.name,
       resetUrl,
+    });
+    await logSecurityEvent({
+      action: "ADMIN_USER_RESET_LINK_CREATED",
+      status: "SUCCESS",
+      actorUserId: admin.id,
+      targetUserId: target.id,
+      request,
     });
     return NextResponse.json({
       ok: true,
@@ -49,25 +83,41 @@ export async function POST(
   }
 
   const customPw = typeof body.password === "string" ? body.password.trim() : "";
-  if (customPw && customPw.length < 6) {
-    return NextResponse.json(
-      { error: "Temporary password must be at least 6 characters" },
-      { status: 400 }
-    );
+  if (customPw) {
+    const pwCheck = validatePasswordStrength(customPw, {
+      email: target.email,
+      name: target.name,
+    });
+    if (!pwCheck.ok) {
+      return NextResponse.json({ error: pwCheck.error }, { status: 400 });
+    }
   }
 
   const temporaryPassword = customPw || generateTempPassword();
   const passwordHash = await hashPassword(temporaryPassword);
+  const now = new Date();
 
   await prisma.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: target.id },
-      data: { passwordHash },
+      data: { passwordHash, passwordUpdatedAt: now },
     });
     await tx.passwordResetToken.updateMany({
       where: { userId: target.id, usedAt: null },
-      data: { usedAt: new Date() },
+      data: { usedAt: now },
     });
+    await tx.session.updateMany({
+      where: { userId: target.id, revokedAt: null },
+      data: { revokedAt: now },
+    });
+  });
+
+  await logSecurityEvent({
+    action: "ADMIN_USER_TEMP_PASSWORD_SET",
+    status: "SUCCESS",
+    actorUserId: admin.id,
+    targetUserId: target.id,
+    request,
   });
 
   return NextResponse.json({

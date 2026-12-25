@@ -1,10 +1,29 @@
 import crypto from "crypto";
+import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { getSystemConfig, parseServiceNotices } from "./config";
 import { generateApiKey, generateReferralCode, hashPassword } from "./auth";
 import { round2 } from "./currency";
+import {
+  addPaise,
+  decimalToNumber,
+  isValidMoneyInput,
+  toDecimal,
+  toPaise,
+} from "./money";
+import {
+  computeDepositFeePaise,
+  createDepositRequestSafe,
+  processDepositDecision,
+  validatePaymentReference,
+} from "./deposit";
+import { redeemGiftCodeForUser } from "./gift-code";
+import {
+  getFamPayEmailConfig,
+  syncAndAutoApproveFamPayDeposits,
+} from "./fampay-email";
+import { logSecurityEvent } from "./audit";
 import { formatPhoneWithCountryCode } from "./phone";
-import { awardDepositReferralCommission } from "./affiliate";
 import { buildUpiPaymentUri, generateQrPngBuffer } from "./payment-qr";
 import {
   fetchServiceCountryOffers,
@@ -83,11 +102,12 @@ function getMainReplyKeyboard(isAdmin: boolean): ReplyKeyboardMarkup {
 }
 
 function isTelegramAdmin(
-  userRole: string,
+  _userRole: string,
   telegramId: string,
   adminIds: string[]
 ): boolean {
-  return userRole === "ADMIN" || adminIds.includes(telegramId);
+  if (!/^\d{5,20}$/.test(telegramId)) return false;
+  return adminIds.includes(telegramId);
 }
 
 async function ensureTelegramUser(tgUser: TelegramUser, referralCodeArg?: string) {
@@ -105,8 +125,13 @@ async function ensureTelegramUser(tgUser: TelegramUser, referralCodeArg?: string
   if (!existing && referralCodeArg?.startsWith("link_")) {
     const key = referralCodeArg.slice(5).trim();
     if (key) {
+      const cfg = await getSystemConfig();
       const targetUser = await prisma.user.findUnique({ where: { apiKey: key } });
-      if (targetUser && !targetUser.telegramId) {
+      if (
+        targetUser &&
+        !targetUser.telegramId &&
+        (targetUser.role !== "ADMIN" || cfg.effectiveTelegramAdminIds.includes(tgId))
+      ) {
         return prisma.user.update({
           where: { id: targetUser.id },
           data: { telegramId: tgId, telegramUsername: tgUsername },
@@ -181,7 +206,7 @@ export function buildOrderCard(order: {
   countryCode?: string | null;
   countryName: string;
   phoneNumber: string | null;
-  sellPrice: number;
+  sellPrice: number | Prisma.Decimal;
   status: string;
   otpCode: string | null;
   smsText: string | null;
@@ -224,7 +249,7 @@ export function buildOrderCard(order: {
     `📦 <b>Order #${order.id}</b> — ${escapeHtml(order.serviceName)}`,
     `🌍 Country: <b>${escapeHtml(order.countryName)}</b>`,
     `📱 Number: <code>${escapeHtml(formattedPhone || "Assigning...")}</code>`,
-    `💰 Price: <b>₹${order.sellPrice.toFixed(2)}</b>${order.refunded ? " (Refunded)" : ""}`,
+    `💰 Price: <b>₹${decimalToNumber(order.sellPrice).toFixed(2)}</b>${order.refunded ? " (Refunded)" : ""}`,
     `📊 Status: <b>${statusBadge[order.status] || escapeHtml(order.status)}</b>`,
   ];
 
@@ -293,7 +318,7 @@ async function showHomeMenu(
   user: {
     id: string;
     name: string;
-    balance: number;
+    balance: number | Prisma.Decimal;
     role: string;
     telegramId: string | null;
   },
@@ -312,7 +337,7 @@ async function showHomeMenu(
   const text = [
     `👋 Welcome to <b>${escapeHtml(cfg.siteName)}</b>, ${escapeHtml(user.name)}!`,
     ``,
-    `👛 Balance: <b>₹${user.balance.toFixed(2)}</b>`,
+    `👛 Balance: <b>₹${decimalToNumber(user.balance).toFixed(2)}</b>`,
     `📦 Active Orders: <b>${activeOrders}</b>`,
     ``,
     `Buy instant virtual numbers for OTP verification across 2,900+ apps & 180+ countries.`,
@@ -501,7 +526,7 @@ async function showCountriesForService(
 
 async function showBuyConfirm(
   chatId: number | string,
-  user: { balance: number },
+  user: { balance: number | Prisma.Decimal },
   serviceCode: string,
   countryCode: string,
   messageId?: number
@@ -519,6 +544,7 @@ async function showBuyConfirm(
       : undefined;
 
   const price = match?.price ?? svc?.price ?? 15;
+  const userBalance = decimalToNumber(user.balance);
   const countryLabel =
     countryCode === "any"
       ? "🌐 Any Country"
@@ -526,7 +552,7 @@ async function showBuyConfirm(
   const notices = parseServiceNotices(cfg.serviceNoticesJson);
   const notice = notices[serviceCode];
 
-  const hasEnough = user.balance >= price;
+  const hasEnough = userBalance >= price;
 
   const lines = [
     `🧾 <b>Confirm Number Purchase</b>`,
@@ -535,12 +561,12 @@ async function showBuyConfirm(
     `🌍 Country: <b>${escapeHtml(countryLabel)}</b>`,
     `🔢 Type: ${svc?.multi_sms ? "Multi-OTP" : "Single OTP"}`,
     `💰 Price: <b>₹${price.toFixed(2)}</b>`,
-    `👛 Your Balance: <b>₹${user.balance.toFixed(2)}</b>`,
+    `👛 Your Balance: <b>₹${userBalance.toFixed(2)}</b>`,
     ...(notice ? [``, `ℹ️ <i>${escapeHtml(notice)}</i>`] : []),
     ...(!hasEnough
       ? [
           ``,
-          `⚠️ <b>Insufficient balance!</b> Need ₹${(price - user.balance).toFixed(2)} more.`,
+          `⚠️ <b>Insufficient balance!</b> Need ₹${(price - userBalance).toFixed(2)} more.`,
         ]
       : []),
   ];
@@ -647,7 +673,7 @@ async function showOrdersList(
 
 async function showWalletMenu(
   chatId: number | string,
-  user: { id: string; balance: number; apiKey: string },
+  user: { id: string; balance: number | Prisma.Decimal; apiKey: string },
   messageId?: number
 ) {
   const [orderCount, pendingDeposits] = await Promise.all([
@@ -658,7 +684,7 @@ async function showWalletMenu(
   const text = [
     `💰 <b>Your Wallet</b>`,
     ``,
-    `👛 Balance: <b>₹${user.balance.toFixed(2)}</b>`,
+    `👛 Balance: <b>₹${decimalToNumber(user.balance).toFixed(2)}</b>`,
     `📦 Total Orders: <b>${orderCount}</b>`,
     `⏳ Pending Deposits: <b>${pendingDeposits}</b>`,
     `🔑 API Key: <code>${escapeHtml(user.apiKey)}</code>`,
@@ -703,7 +729,7 @@ async function showTransactions(
         ? "-"
         : "";
       lines.push(
-        `• <b>${sign}₹${tx.amount.toFixed(2)}</b> [${escapeHtml(tx.type)}] — ${escapeHtml(tx.description)}`
+        `• <b>${sign}₹${decimalToNumber(tx.amount).toFixed(2)}</b> [${escapeHtml(tx.type)}] — ${escapeHtml(tx.description)}`
       );
     }
   }
@@ -729,7 +755,7 @@ async function showReferScreen(
     }),
   ]);
 
-  const earned = round2(commAgg._sum.commissionAmount ?? 0);
+  const earned = round2(decimalToNumber(commAgg._sum.commissionAmount ?? 0));
   const botLink = cfg.effectiveTelegramBotUsername
     ? `https://t.me/${cfg.effectiveTelegramBotUsername}?start=${user.referralCode}`
     : null;
@@ -816,8 +842,8 @@ async function showAdminStats(chatId: number | string, messageId?: number) {
       fetchUpstreamBalance(),
     ]);
 
-  const gross = round2(orderAgg._sum.sellPrice ?? 0);
-  const cost = round2(orderAgg._sum.upstreamPrice ?? 0);
+  const gross = round2(decimalToNumber(orderAgg._sum.sellPrice ?? 0));
+  const cost = round2(decimalToNumber(orderAgg._sum.upstreamPrice ?? 0));
   const profit = round2(gross - cost);
 
   const lines = [
@@ -871,10 +897,11 @@ async function showAdminPendingDeposits(chatId: number | string, messageId?: num
       ? `${escapeHtml(dep.user.name)} (${escapeHtml(dep.user.telegramUsername)})`
       : `${escapeHtml(dep.user.name)} (${escapeHtml(dep.user.email)})`;
 
+    const depAmount = decimalToNumber(dep.amount);
     const text = [
       `📥 <b>Pending Deposit</b>`,
       `👤 ${userLabel}`,
-      `💳 ${escapeHtml(dep.method)} • <b>₹${dep.amount.toFixed(2)}</b>`,
+      `💳 ${escapeHtml(dep.method)} • <b>₹${depAmount.toFixed(2)}</b>`,
       `🧾 Ref: <code>${escapeHtml(dep.referenceCode)}</code>`,
       `🆔 <code>${escapeHtml(dep.id)}</code>`,
     ].join("\n");
@@ -883,7 +910,7 @@ async function showAdminPendingDeposits(chatId: number | string, messageId?: num
       replyMarkup: {
         inline_keyboard: [
           [
-            { text: `✅ Approve ₹${dep.amount.toFixed(2)}`, callback_data: `adm:dep_ok:${dep.id}` },
+            { text: `✅ Approve ₹${depAmount.toFixed(2)}`, callback_data: `adm:dep_ok:${dep.id}` },
             { text: "❌ Reject", callback_data: `adm:dep_no:${dep.id}` },
           ],
         ],
@@ -895,71 +922,25 @@ async function showAdminPendingDeposits(chatId: number | string, messageId?: num
 async function processAdminDepositDecision(params: {
   depositId: string;
   action: "APPROVE" | "REJECT";
+  adminUserId: string;
   adminName: string;
 }) {
-  const cfg = await getSystemConfig();
-  const res = await prisma.$transaction(async (tx) => {
-    const dep = await tx.depositRequest.findUnique({ where: { id: params.depositId } });
-    if (!dep) return { ok: false as const, error: "Deposit request not found" };
-    if (dep.status !== "PENDING") {
-      return { ok: false as const, error: `Already ${dep.status}` };
-    }
-
-    const claimed = await tx.depositRequest.updateMany({
-      where: { id: params.depositId, status: "PENDING" },
-      data: {
-        status: params.action === "APPROVE" ? "APPROVED" : "REJECTED",
-        adminNote: `${params.action === "APPROVE" ? "Approved" : "Rejected"} via Telegram by ${params.adminName}`,
-        reviewedAt: new Date(),
-      },
-    });
-    if (claimed.count === 0) {
-      return { ok: false as const, error: "Already processed" };
-    }
-
-    const target = await tx.user.findUnique({
-      where: { id: dep.userId },
-      select: { balance: true, telegramId: true, name: true },
-    });
-
-    let newBalance: number | undefined;
-    let commissionResult = null;
-    if (params.action === "APPROVE") {
-      const before = round2(target?.balance ?? 0);
-      const after = round2(before + dep.amount);
-      newBalance = after;
-      await tx.user.update({ where: { id: dep.userId }, data: { balance: after } });
-      await tx.transaction.create({
-        data: {
-          userId: dep.userId,
-          type: "DEPOSIT",
-          amount: dep.amount,
-          balanceBefore: before,
-          balanceAfter: after,
-          description: `${dep.method} deposit approved (${dep.referenceCode})`,
-          referenceId: dep.id,
-        },
-      });
-
-      commissionResult = await awardDepositReferralCommission(tx, {
-        userId: dep.userId,
-        depositId: dep.id,
-        depositAmount: dep.amount,
-        method: dep.method,
-        ratePercent: cfg.affiliatePercent,
-      });
-    }
-
-    return {
-      ok: true as const,
-      dep,
-      target,
-      newBalance,
-      commissionResult,
-    };
+  const res = await processDepositDecision({
+    depositId: params.depositId,
+    action: params.action,
+    adminUserId: params.adminUserId,
+    adminLabel: `Telegram:${params.adminName}`,
   });
 
   if (res.ok) {
+    await logSecurityEvent({
+      action: params.action === "APPROVE" ? "DEPOSIT_APPROVED" : "DEPOSIT_REJECTED",
+      status: "SUCCESS",
+      actorUserId: params.adminUserId,
+      targetUserId: res.dep.userId,
+      metadata: { depositId: res.dep.id, method: res.dep.method, amount: res.dep.amount, via: "telegram" },
+    });
+
     await notifyUserDepositResult({
       telegramId: res.target?.telegramId,
       approved: params.action === "APPROVE",
@@ -1039,14 +1020,18 @@ async function handleStatefulInput(
   }
 
   if (state.step === "dep_amount") {
-    const amount = round2(Number(trimmed.replace(/[₹,\s]/g, "")));
-    if (!Number.isFinite(amount) || amount < 20 || amount > 50000) {
+    const parsedAmt = isValidMoneyInput(trimmed.replace(/[₹,\s]/g, ""), {
+      minPaise: 2000,
+      maxPaise: 5000000,
+    });
+    if (!parsedAmt.ok) {
       await sendTelegramMessage(
         chatId,
         `⚠️ Please enter a valid amount between <b>₹20</b> and <b>₹50,000</b> (or send /cancel):`
       );
       return;
     }
+    const amount = parsedAmt.amount;
 
     const cfg = await getSystemConfig();
     await setUserState(user.id, {
@@ -1135,44 +1120,73 @@ async function handleStatefulInput(
   }
 
   if (state.step === "dep_utr") {
-    if (trimmed.length < 4) {
+    const refCheck = validatePaymentReference(trimmed, state.method);
+    if (!refCheck.ok) {
       await sendTelegramMessage(
         chatId,
-        `⚠️ Please enter a valid UTR / Transaction Reference ID (at least 4 characters), or /cancel:`
-      );
-      return;
-    }
-
-    const { findDuplicateDepositReference } = await import("@/lib/deposit");
-    const existingRef = await findDuplicateDepositReference(trimmed);
-    if (existingRef) {
-      await sendTelegramMessage(
-        chatId,
-        existingRef.status === "APPROVED"
-          ? `⚠️ This UTR / Transaction ID has already been credited. Please enter a different reference ID or /cancel:`
-          : `⚠️ A deposit request with this UTR / Transaction ID is already pending review. Please wait for approval or /cancel:`
+        `⚠️ ${escapeHtml(refCheck.error)} (or send /cancel):`
       );
       return;
     }
 
     const cfg = await getSystemConfig();
-    const feeAmount =
-      state.method === "CRYPTO"
-        ? round2(state.amount * (cfg.cryptoFeePercent / 100))
-        : 0;
+    const amountPaise = toPaise(state.amount);
+    const feePaise = computeDepositFeePaise(amountPaise, state.method, cfg.cryptoFeePercent);
 
-    const deposit = await prisma.depositRequest.create({
-      data: {
-        userId: user.id,
-        method: state.method,
-        amount: state.amount,
-        feeAmount,
-        referenceCode: trimmed,
-        status: "PENDING",
-      },
+    const created = await createDepositRequestSafe({
+      userId: user.id,
+      method: state.method,
+      amountPaise,
+      feePaise,
+      displayRef: refCheck.displayRef,
+      normalizedRef: refCheck.normalized,
     });
 
+    if (!created.ok) {
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ ${escapeHtml(created.error)} Please enter a different reference ID or /cancel:`
+      );
+      return;
+    }
+    const deposit = created.deposit;
+
     await setUserState(user.id, null);
+
+    let autoApproved = false;
+    if (deposit.method === "UPI" && getFamPayEmailConfig().enabled) {
+      await syncAndAutoApproveFamPayDeposits({ maxFetch: 15 }).catch(() => ({
+        fetched: 0,
+        approved: 0,
+      }));
+      const refreshed = await prisma.depositRequest.findUnique({
+        where: { id: deposit.id },
+        select: { status: true },
+      });
+      autoApproved = refreshed?.status === "APPROVED";
+    }
+
+    if (autoApproved) {
+      const freshUser = await prisma.user.findUnique({
+        where: { id: user.id },
+        select: { balance: true },
+      });
+      await sendTelegramMessage(
+        chatId,
+        [
+          `⚡ <b>Deposit Verified & Approved Automatically!</b>`,
+          ``,
+          `💳 Method: <b>${escapeHtml(deposit.method)}</b>`,
+          `💰 Credited: <b>₹${deposit.amount.toFixed(2)}</b>`,
+          `🧾 Reference: <code>${escapeHtml(deposit.referenceCode)}</code>`,
+          ...(freshUser
+            ? [`👛 New Balance: <b>₹${decimalToNumber(freshUser.balance).toFixed(2)}</b>`]
+            : []),
+        ].join("\n"),
+        { replyMarkup: getMainReplyKeyboard(isAdmin) }
+      );
+      return;
+    }
 
     await notifyAdminsNewDeposit({
       depositId: deposit.id,
@@ -1204,61 +1218,9 @@ async function handleStatefulInput(
   }
 
   if (state.step === "gift_code") {
-    const code = trimmed.toUpperCase();
     await setUserState(user.id, null);
 
-    const result = await prisma.$transaction(async (tx) => {
-      const gift = await tx.giftCode.findUnique({ where: { code } });
-      if (!gift || !gift.active) {
-        return { ok: false as const, error: "Invalid or inactive gift code." };
-      }
-      if (gift.expiresAt && gift.expiresAt.getTime() < Date.now()) {
-        return { ok: false as const, error: "This gift code has expired." };
-      }
-      if (gift.usedCount >= gift.maxUses) {
-        return { ok: false as const, error: "Gift code usage limit reached." };
-      }
-      const already = await tx.giftRedemption.findUnique({
-        where: { giftCodeId_userId: { giftCodeId: gift.id, userId: user.id } },
-      });
-      if (already) {
-        return { ok: false as const, error: "You have already redeemed this gift code." };
-      }
-
-      const updatedGift = await tx.giftCode.updateMany({
-        where: { id: gift.id, usedCount: { lt: gift.maxUses } },
-        data: { usedCount: { increment: 1 } },
-      });
-      if (updatedGift.count === 0) {
-        return { ok: false as const, error: "Gift code usage limit reached." };
-      }
-
-      await tx.giftRedemption.create({
-        data: { giftCodeId: gift.id, userId: user.id },
-      });
-
-      const curr = await tx.user.findUnique({
-        where: { id: user.id },
-        select: { balance: true },
-      });
-      const before = round2(curr?.balance ?? 0);
-      const after = round2(before + gift.amount);
-
-      await tx.user.update({ where: { id: user.id }, data: { balance: after } });
-      await tx.transaction.create({
-        data: {
-          userId: user.id,
-          type: "BONUS",
-          amount: gift.amount,
-          balanceBefore: before,
-          balanceAfter: after,
-          description: `Gift code redeemed: ${gift.code}`,
-          referenceId: gift.id,
-        },
-      });
-
-      return { ok: true as const, amount: gift.amount, balance: after };
-    });
+    const result = await redeemGiftCodeForUser(user.id, trimmed);
 
     if (!result.ok) {
       await sendTelegramMessage(chatId, `❌ ${escapeHtml(result.error)}`, {
@@ -1320,7 +1282,7 @@ async function handleStatefulInput(
       [
         `👤 Found: <b>${escapeHtml(target.name)}</b>`,
         `🆔 <code>${escapeHtml(target.telegramId || target.email)}</code>`,
-        `👛 Current Balance: <b>₹${target.balance.toFixed(2)}</b>`,
+        `👛 Current Balance: <b>₹${decimalToNumber(target.balance).toFixed(2)}</b>`,
         ``,
         `Enter amount to credit (e.g. <code>100</code>) or deduct (e.g. <code>-50</code>):`,
       ].join("\n"),
@@ -1334,44 +1296,64 @@ async function handleStatefulInput(
   }
 
   if (state.step === "adm_credit_amt") {
-    const delta = round2(Number(trimmed));
-    if (!Number.isFinite(delta) || delta === 0) {
+    const parsedDelta = isValidMoneyInput(trimmed, { minPaise: -10_000_000, maxPaise: 10_000_000 });
+    if (!parsedDelta.ok || parsedDelta.paise === 0) {
       await sendTelegramMessage(
         chatId,
         `⚠️ Enter a non-zero numeric amount (e.g. <code>100</code> or <code>-25</code>), or /cancel:`
       );
       return;
     }
+    const deltaPaise = parsedDelta.paise;
+    const delta = parsedDelta.amount;
 
     await setUserState(user.id, null);
 
     const res = await prisma.$transaction(async (tx) => {
-      const target = await tx.user.findUnique({
-        where: { id: state.targetUserId },
-        select: { id: true, name: true, balance: true, telegramId: true },
-      });
-      if (!target) return null;
+      const locked = await tx.$queryRaw<
+        Array<{ id: string; name: string; balance: Prisma.Decimal; telegramId: string | null }>
+      >`SELECT id, name, balance, "telegramId" FROM "User" WHERE id = ${state.targetUserId} FOR UPDATE`;
+      const target = locked[0];
+      if (!target) return { ok: false as const, error: "Target user no longer exists." };
 
-      const before = round2(target.balance);
-      const after = round2(Math.max(0, before + delta));
-      await tx.user.update({ where: { id: target.id }, data: { balance: after } });
+      const beforePaise = toPaise(target.balance);
+      const afterPaise = addPaise(beforePaise, deltaPaise);
+      if (afterPaise < 0) {
+        return {
+          ok: false as const,
+          error: `Insufficient balance (current ₹${decimalToNumber(target.balance).toFixed(2)}) for deduction.`,
+        };
+      }
+
+      await tx.user.update({
+        where: { id: target.id },
+        data: { balance: toDecimal(afterPaise) },
+      });
       await tx.transaction.create({
         data: {
           userId: target.id,
           type: "ADMIN_CREDIT",
-          amount: Math.abs(delta),
-          balanceBefore: before,
-          balanceAfter: after,
+          amount: toDecimal(Math.abs(deltaPaise)),
+          balanceBefore: toDecimal(beforePaise),
+          balanceAfter: toDecimal(afterPaise),
           description: `${delta >= 0 ? "+" : "-"}₹${Math.abs(delta).toFixed(2)} • Telegram Admin adjustment`,
         },
       });
-      return { target, after };
+      return { ok: true as const, target, after: decimalToNumber(toDecimal(afterPaise)) };
     });
 
-    if (!res) {
-      await sendTelegramMessage(chatId, `❌ Target user no longer exists.`);
+    if (!res.ok) {
+      await sendTelegramMessage(chatId, `❌ ${escapeHtml(res.error)}`);
       return;
     }
+
+    await logSecurityEvent({
+      action: "ADMIN_BALANCE_ADJUSTMENT",
+      status: "SUCCESS",
+      actorUserId: user.id,
+      targetUserId: res.target.id,
+      metadata: { delta, newBalance: res.after, via: "telegram" },
+    });
 
     if (res.target.telegramId) {
       await sendTelegramMessage(
@@ -1391,10 +1373,10 @@ async function handleStatefulInput(
   if (state.step === "adm_gift_input") {
     const parts = trimmed.split(/\s+/);
     const code = (parts[0] || "").toUpperCase();
-    const amount = round2(Number(parts[1]));
+    const parsedGiftAmt = isValidMoneyInput(parts[1], { minPaise: 100, maxPaise: 1000000 });
     const maxUses = parts[2] ? parseInt(parts[2], 10) : 100;
 
-    if (!code || code.length < 3 || !Number.isFinite(amount) || amount <= 0 || !Number.isInteger(maxUses) || maxUses <= 0) {
+    if (!/^[A-Z0-9_-]{3,40}$/.test(code) || !parsedGiftAmt.ok || !Number.isInteger(maxUses) || maxUses <= 0 || maxUses > 100000) {
       await sendTelegramMessage(
         chatId,
         `⚠️ Format: <code>CODE AMOUNT [MAX_USES]</code>\nExample: <code>DIWALI50 50 100</code>\nOr send /cancel:`
@@ -1406,11 +1388,11 @@ async function handleStatefulInput(
 
     try {
       const gift = await prisma.giftCode.create({
-        data: { code, amount, maxUses, active: true },
+        data: { code, amount: toDecimal(parsedGiftAmt.paise), maxUses, active: true },
       });
       await sendTelegramMessage(
         chatId,
-        `🎁 <b>Gift Code Created!</b>\n\nCode: <code>${escapeHtml(gift.code)}</code>\nValue: <b>₹${gift.amount.toFixed(2)}</b>\nMax Uses: <b>${gift.maxUses}</b>`,
+        `🎁 <b>Gift Code Created!</b>\n\nCode: <code>${escapeHtml(gift.code)}</code>\nValue: <b>₹${decimalToNumber(gift.amount).toFixed(2)}</b>\nMax Uses: <b>${gift.maxUses}</b>`,
         { replyMarkup: { inline_keyboard: [[{ text: "🛡 Admin Panel", callback_data: "adm:home" }]] } }
       );
     } catch {
@@ -1527,7 +1509,15 @@ async function handleMessage(msg: TelegramMessage) {
 
     const tgIdStr = String(msg.from.id);
     const tgUsername = msg.from.username ? `@${msg.from.username}` : null;
-    if (user.email.endsWith("@telegram.local") && user.balance === 0) {
+    if (target.role === "ADMIN" && !cfg.effectiveTelegramAdminIds.includes(tgIdStr)) {
+      await sendTelegramMessage(
+        msg.chat.id,
+        `⛔ Administrator accounts can only be linked to an authorized Telegram Admin ID.`
+      );
+      return;
+    }
+
+    if (user.email.endsWith("@telegram.local") && toPaise(user.balance) === 0) {
       const orderCount = await prisma.order.count({ where: { userId: user.id } });
       if (orderCount === 0) {
         await prisma.user.delete({ where: { id: user.id } });
@@ -1537,7 +1527,7 @@ async function handleMessage(msg: TelegramMessage) {
         });
         await sendTelegramMessage(
           msg.chat.id,
-          `✅ Linked to <b>${escapeHtml(linked.email)}</b>! Balance: <b>₹${linked.balance.toFixed(2)}</b>`
+          `✅ Linked to <b>${escapeHtml(linked.email)}</b>! Balance: <b>₹${decimalToNumber(linked.balance).toFixed(2)}</b>`
         );
         await showHomeMenu(msg.chat.id, linked, isAdmin, undefined, true);
         return;
@@ -1609,6 +1599,8 @@ async function handleMessage(msg: TelegramMessage) {
 }
 
 async function handleCallbackQuery(cb: TelegramCallbackQuery) {
+  if (!cb.from || cb.from.is_bot) return;
+  if (cb.message && cb.message.chat.type !== "private") return;
   const data = cb.data || "";
   const chatId = cb.message?.chat.id ?? cb.from.id;
   const messageId = cb.message?.message_id;
@@ -1934,6 +1926,7 @@ async function handleCallbackQuery(cb: TelegramCallbackQuery) {
       const res = await processAdminDepositDecision({
         depositId,
         action: approve ? "APPROVE" : "REJECT",
+        adminUserId: user.id,
         adminName: user.name,
       });
 
@@ -1969,6 +1962,22 @@ async function handleCallbackQuery(cb: TelegramCallbackQuery) {
 }
 
 export async function handleTelegramUpdate(update: TelegramUpdate) {
+  if (!Number.isInteger(update?.update_id) || update.update_id <= 0) {
+    return;
+  }
+
+  try {
+    await prisma.telegramProcessedUpdate.create({
+      data: { updateId: BigInt(update.update_id) },
+    });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      // Duplicate or replayed Telegram update_id — ignore idempotently
+      return;
+    }
+    throw err;
+  }
+
   if (update.callback_query) {
     await handleCallbackQuery(update.callback_query);
     return;

@@ -4,6 +4,12 @@ import { prisma } from "@/lib/prisma";
 import { syncOrderWithUpstream } from "@/lib/orders";
 import { escapeHtml, sendTelegramMessage } from "@/lib/telegram";
 import { buildOrderCard } from "@/lib/telegram-bot";
+import { timingSafeEqualStrings } from "@/lib/secrets";
+import { logSecurityEvent } from "@/lib/audit";
+import {
+  getFamPayEmailConfig,
+  syncAndAutoApproveFamPayDeposits,
+} from "@/lib/fampay-email";
 
 function safeCountSms(allSmsJson: string): number {
   try {
@@ -15,18 +21,48 @@ function safeCountSms(allSmsJson: string): number {
 }
 
 async function runPoll(request: Request) {
+  const expectedSecret = (process.env.CRON_SECRET || "").trim();
+  if (!expectedSecret || expectedSecret.length < 16) {
+    await logSecurityEvent({
+      action: "CRON_POLL_UNCONFIGURED",
+      status: "BLOCKED",
+      request,
+    });
+    return NextResponse.json(
+      { error: "CRON_SECRET is not configured" },
+      { status: 503, headers: { "Cache-Control": "private, no-store" } }
+    );
+  }
+
+  const auth = request.headers.get("authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!token || !timingSafeEqualStrings(token, expectedSecret)) {
+    await logSecurityEvent({
+      action: "CRON_POLL_UNAUTHORIZED",
+      status: "BLOCKED",
+      request,
+    });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: { "Cache-Control": "private, no-store" } }
+    );
+  }
+
   const cfg = await getSystemConfig();
-  const expectedSecret = process.env.CRON_SECRET || cfg.effectiveTelegramWebhookSecret;
-  if (expectedSecret) {
-    const auth = request.headers.get("authorization") || "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (token !== expectedSecret) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  let depositsAutoApproved = 0;
+  if (getFamPayEmailConfig().enabled) {
+    const depSync = await syncAndAutoApproveFamPayDeposits({ maxFetch: 20 }).catch(
+      () => ({ fetched: 0, approved: 0 })
+    );
+    depositsAutoApproved = depSync.approved;
   }
 
   if (!cfg.effectiveTelegramBotToken) {
-    return NextResponse.json({ ok: false, error: "Telegram bot token not configured" });
+    return NextResponse.json({
+      ok: false,
+      error: "Telegram bot token not configured",
+      depositsAutoApproved,
+    });
   }
 
   const activeOrders = await prisma.order.findMany({
@@ -81,7 +117,10 @@ async function runPoll(request: Request) {
     }
   }
 
-  return NextResponse.json({ ok: true, checked, notified });
+  return NextResponse.json(
+    { ok: true, checked, notified, depositsAutoApproved },
+    { headers: { "Cache-Control": "private, no-store" } }
+  );
 }
 
 export async function GET(request: Request) {

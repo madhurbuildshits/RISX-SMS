@@ -59,6 +59,11 @@ export function escapeHtml(input: unknown): string {
     .replace(/"/g, "&quot;");
 }
 
+function sanitizeTelegramError(msg: string, token: string): string {
+  if (!token) return msg;
+  return msg.split(token).join("[REDACTED]");
+}
+
 export async function callTelegramApi<T = unknown>(
   method: string,
   payload: Record<string, unknown> = {},
@@ -91,15 +96,19 @@ export async function callTelegramApi<T = unknown>(
     if (!json.ok) {
       return {
         ok: false,
-        description: json.description || `Telegram HTTP ${res.status}`,
+        description: sanitizeTelegramError(
+          json.description || `Telegram HTTP ${res.status}`,
+          token
+        ),
       };
     }
 
     return { ok: true, result: json.result as T };
   } catch (err) {
+    const raw = err instanceof Error ? err.message : "Telegram API unreachable";
     return {
       ok: false,
-      description: err instanceof Error ? err.message : "Telegram API unreachable",
+      description: sanitizeTelegramError(raw, token),
     };
   }
 }
@@ -195,15 +204,19 @@ export async function sendTelegramPhoto(
     if (!json.ok) {
       return {
         ok: false,
-        description: json.description || `Telegram HTTP ${res.status}`,
+        description: sanitizeTelegramError(
+          json.description || `Telegram HTTP ${res.status}`,
+          token
+        ),
       };
     }
 
     return { ok: true, result: json.result as TelegramMessage };
   } catch (err) {
+    const raw = err instanceof Error ? err.message : "Telegram API unreachable";
     return {
       ok: false,
-      description: err instanceof Error ? err.message : "Telegram API unreachable",
+      description: sanitizeTelegramError(raw, token),
     };
   }
 }
@@ -320,6 +333,77 @@ export async function notifyAdminsNewDeposit(params: {
   await Promise.allSettled(
     cfg.effectiveTelegramAdminIds.map((adminId) =>
       sendTelegramMessage(adminId, lines.join("\n"), { replyMarkup })
+    )
+  );
+}
+
+export async function notifyAdminsDepositAutoApproved(params: {
+  depositId: string;
+  amount: number;
+  referenceCode: string;
+  userName: string;
+  userEmail: string;
+  userTelegramUsername?: string | null;
+  utr?: string | null;
+  transactionId?: string | null;
+}) {
+  const cfg = await getSystemConfig();
+  if (!cfg.effectiveTelegramBotToken || cfg.effectiveTelegramAdminIds.length === 0) {
+    return;
+  }
+
+  const userTag = params.userTelegramUsername
+    ? `${escapeHtml(params.userName)} (${escapeHtml(params.userTelegramUsername)})`
+    : `${escapeHtml(params.userName)} (${escapeHtml(params.userEmail)})`;
+
+  const lines = [
+    `⚡ <b>Deposit Auto-Approved (FamApp)</b>`,
+    ``,
+    `👤 User: ${userTag}`,
+    `💰 Amount: <b>₹${params.amount.toFixed(2)}</b>`,
+    `🧾 Submitted Ref: <code>${escapeHtml(params.referenceCode)}</code>`,
+    ...(params.utr ? [`🔢 Email UTR: <code>${escapeHtml(params.utr)}</code>`] : []),
+    ...(params.transactionId
+      ? [`🔖 FamApp TxID: <code>${escapeHtml(params.transactionId)}</code>`]
+      : []),
+    `🆔 Request ID: <code>${escapeHtml(params.depositId)}</code>`,
+  ];
+
+  await Promise.allSettled(
+    cfg.effectiveTelegramAdminIds.map((adminId) =>
+      sendTelegramMessage(adminId, lines.join("\n"))
+    )
+  );
+}
+
+export async function notifyAdminsDepositMismatch(params: {
+  depositId: string;
+  userName: string;
+  userEmail: string;
+  referenceCode: string;
+  claimedAmount: number;
+  receivedAmount: number;
+}) {
+  const cfg = await getSystemConfig();
+  if (!cfg.effectiveTelegramBotToken || cfg.effectiveTelegramAdminIds.length === 0) {
+    return;
+  }
+
+  const lines = [
+    `⚠️ <b>FamApp Deposit Amount Mismatch</b>`,
+    ``,
+    `👤 User: ${escapeHtml(params.userName)} (${escapeHtml(params.userEmail)})`,
+    `🧾 UTR / Ref: <code>${escapeHtml(params.referenceCode)}</code>`,
+    `📝 Claimed Amount: <b>₹${params.claimedAmount.toFixed(2)}</b>`,
+    `🏦 Received in FamApp: <b>₹${params.receivedAmount.toFixed(2)}</b>`,
+    `🆔 Request ID: <code>${escapeHtml(params.depositId)}</code>`,
+    ``,
+    `Auto-approval was blocked. Please review manually.`,
+  ];
+
+  await Promise.allSettled(
+    cfg.effectiveTelegramAdminIds.map((adminId) =>
+      sendTelegramMessage(adminId, lines.join("\n"))
     )
   );
 }

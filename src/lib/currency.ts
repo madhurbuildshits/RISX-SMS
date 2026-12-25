@@ -1,3 +1,5 @@
+export { round2 } from "./money";
+
 export type CurrencyCode = "INR" | "USD" | "EUR";
 
 export const CURRENCY_META: Record<
@@ -14,8 +16,4 @@ export function formatMoney(amountInr: number, currency: string = "INR"): string
   const meta = CURRENCY_META[code];
   const converted = amountInr * meta.rateFromInr;
   return `${meta.symbol}${converted.toFixed(2)}`;
-}
-
-export function round2(val: number): number {
-  return Math.round((val + Number.EPSILON) * 100) / 100;
 }

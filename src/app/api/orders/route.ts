@@ -1,7 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
+import { decimalToNumber, round2 } from "@/lib/money";
 import { prisma } from "@/lib/prisma";
-import { syncOrderWithUpstream } from "@/lib/orders";
+import { serializeOrderForUser, syncOrderWithUpstream } from "@/lib/orders";
+
+const ALLOWED_ORDER_STATUSES = new Set([
+  "all",
+  "active",
+  "pending",
+  "waiting_next",
+  "completed",
+  "cancelled",
+  "expired",
+  "failed",
+]);
+
+function isValidIsoDateOnly(val: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const d = new Date(`${val}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime());
+}
 
 export async function GET(request: NextRequest) {
   const user = await getSessionUser();
@@ -19,16 +37,18 @@ export async function GET(request: NextRequest) {
     const activeOrders = await prisma.order.findMany({
       where: { userId: user.id, status: { in: ["pending", "active", "waiting_next"] } },
       select: { id: true },
+      take: 30,
     });
     await Promise.all(activeOrders.map((o) => syncOrderWithUpstream(o.id)));
   }
 
-  const statusFilter = sp.get("status") || "all";
-  const search = (sp.get("search") || "").trim().toLowerCase();
+  const rawStatus = sp.get("status") || "all";
+  const statusFilter = ALLOWED_ORDER_STATUSES.has(rawStatus) ? rawStatus : "all";
+  const search = (sp.get("search") || "").trim().slice(0, 100).toLowerCase();
   const from = sp.get("from");
   const to = sp.get("to");
   const sort = sp.get("sort") || "newest";
-  const page = Math.max(1, Number(sp.get("page") || 1) || 1);
+  const page = Math.max(1, Math.min(1000, Number(sp.get("page") || 1) || 1));
   const limit = Math.min(250, Math.max(10, Number(sp.get("limit") || 250) || 250));
 
   const where: Record<string, unknown> = { userId: user.id };
@@ -39,10 +59,10 @@ export async function GET(request: NextRequest) {
       where.status = statusFilter;
     }
   }
-  if (from || to) {
+  if ((from && isValidIsoDateOnly(from)) || (to && isValidIsoDateOnly(to))) {
     const createdAt: Record<string, Date> = {};
-    if (from) createdAt.gte = new Date(`${from}T00:00:00.000Z`);
-    if (to) createdAt.lte = new Date(`${to}T23:59:59.999Z`);
+    if (from && isValidIsoDateOnly(from)) createdAt.gte = new Date(`${from}T00:00:00.000Z`);
+    if (to && isValidIsoDateOnly(to)) createdAt.lte = new Date(`${to}T23:59:59.999Z`);
     where.createdAt = createdAt;
   }
 
@@ -81,7 +101,7 @@ export async function GET(request: NextRequest) {
       : Promise.resolve({ balance: user.balance }),
   ]);
 
-  let orders = ordersRaw;
+  let orders = ordersRaw.map(serializeOrderForUser);
   if (search) {
     orders = orders.filter(
       (o) =>
@@ -111,7 +131,7 @@ export async function GET(request: NextRequest) {
       cancelledCount += cnt;
     }
     if (!row.refunded) {
-      totalSpent += row._sum.sellPrice ?? 0;
+      totalSpent += decimalToNumber(row._sum.sellPrice ?? 0);
     }
   }
 
@@ -121,14 +141,14 @@ export async function GET(request: NextRequest) {
   return NextResponse.json(
     {
       orders,
-      balance: refreshedUser?.balance ?? user.balance,
+      balance: decimalToNumber(refreshedUser?.balance ?? user.balance),
       stats: {
         totalOrders,
         completedCount,
         activeCount,
         cancelledCount,
         smsReceivedCount,
-        totalSpent: Math.round(totalSpent * 100) / 100,
+        totalSpent: round2(totalSpent),
         successRate,
       },
     },

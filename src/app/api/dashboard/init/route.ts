@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
 import { getSystemConfig, parseServiceNotices } from "@/lib/config";
+import { decimalToNumber, round2 } from "@/lib/money";
+import { serializeOrderForUser } from "@/lib/orders";
 import { prisma } from "@/lib/prisma";
 import { fetchServiceCountryOffers, fetchUpstreamServices } from "@/lib/sastasms";
 
@@ -52,14 +54,13 @@ export async function GET() {
       cancelledCount += cnt;
     }
     if (!row.refunded) {
-      totalSpent += row._sum.sellPrice ?? 0;
+      totalSpent += decimalToNumber(row._sum.sellPrice ?? 0);
     }
   }
 
   const successRate =
     totalOrders > 0 ? Math.round((smsReceivedCount / totalOrders) * 1000) / 10 : 0;
 
-  // Send top 80 popular/sorted services for instant startup (~4 KB compressed vs 385 KB raw)
   const initialServices = servicesRes.services.slice(0, 80);
 
   const { telegramId, ...safeUser } = user;
@@ -79,19 +80,19 @@ export async function GET() {
         cryptoFeePercent: cfg.cryptoFeePercent,
         affiliatePercent: cfg.affiliatePercent,
         supportTelegram: cfg.supportTelegram,
-        telegramBotUsername: cfg.telegramBotUsername,
+        telegramBotUsername: cfg.effectiveTelegramBotUsername,
         serviceNotices: parseServiceNotices(cfg.serviceNoticesJson),
       },
       services: initialServices,
       totalServices: servicesRes.services.length,
-      orders,
+      orders: orders.map(serializeOrderForUser),
       stats: {
         totalOrders,
         completedCount,
         activeCount,
         cancelledCount,
         smsReceivedCount,
-        totalSpent: Math.round(totalSpent * 100) / 100,
+        totalSpent: round2(totalSpent),
         successRate,
       },
       prefetchedOffers: {

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
 import { getSystemConfig } from "@/lib/config";
-import { round2 } from "@/lib/currency";
+import { decimalToNumber, round2 } from "@/lib/money";
 import { prisma } from "@/lib/prisma";
 
 function maskName(name: string, email: string): string {
@@ -13,7 +13,10 @@ function maskName(name: string, email: string): string {
 export async function GET() {
   const user = await getSessionUser();
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: { "Cache-Control": "private, no-store" } }
+    );
   }
 
   const [cfg, commissions, referrals] = await Promise.all([
@@ -47,44 +50,47 @@ export async function GET() {
   startOfToday.setHours(0, 0, 0, 0);
 
   const totalEarned = round2(
-    commissions.reduce((acc, c) => acc + c.commissionAmount, 0)
+    commissions.reduce((acc, c) => acc + decimalToNumber(c.commissionAmount), 0)
   );
   const todayEarned = round2(
     commissions
       .filter((c) => c.createdAt >= startOfToday)
-      .reduce((acc, c) => acc + c.commissionAmount, 0)
+      .reduce((acc, c) => acc + decimalToNumber(c.commissionAmount), 0)
   );
   const activeReferrals = referrals.filter(
     (r) => r.depositRequests.length > 0 || r.orders.length > 0
   ).length;
 
-  return NextResponse.json({
-    referralCode: user.referralCode,
-    ratePercent: cfg.affiliatePercent,
-    metrics: {
-      totalEarned,
-      todayEarned,
-      totalReferrals: referrals.length,
-      activeReferrals,
+  return NextResponse.json(
+    {
+      referralCode: user.referralCode,
       ratePercent: cfg.affiliatePercent,
+      metrics: {
+        totalEarned,
+        todayEarned,
+        totalReferrals: referrals.length,
+        activeReferrals,
+        ratePercent: cfg.affiliatePercent,
+      },
+      commissions: commissions.map((c) => ({
+        id: c.id,
+        referee: maskName(c.referee.name, c.referee.email),
+        serviceCode: c.serviceCode,
+        orderAmount: decimalToNumber(c.orderAmount),
+        ratePercent: decimalToNumber(c.ratePercent),
+        commissionAmount: decimalToNumber(c.commissionAmount),
+        createdAt: c.createdAt,
+      })),
+      referrals: referrals.map((r) => ({
+        id: r.id,
+        referee: maskName(r.name, r.email),
+        joinedAt: r.createdAt,
+        active: r.depositRequests.length > 0 || r.orders.length > 0,
+        totalCommission: round2(
+          r.commissionsGenerated.reduce((acc, g) => acc + decimalToNumber(g.commissionAmount), 0)
+        ),
+      })),
     },
-    commissions: commissions.map((c) => ({
-      id: c.id,
-      referee: maskName(c.referee.name, c.referee.email),
-      serviceCode: c.serviceCode,
-      orderAmount: c.orderAmount,
-      ratePercent: c.ratePercent,
-      commissionAmount: c.commissionAmount,
-      createdAt: c.createdAt,
-    })),
-    referrals: referrals.map((r) => ({
-      id: r.id,
-      referee: maskName(r.name, r.email),
-      joinedAt: r.createdAt,
-      active: r.depositRequests.length > 0 || r.orders.length > 0,
-      totalCommission: round2(
-        r.commissionsGenerated.reduce((acc, g) => acc + g.commissionAmount, 0)
-      ),
-    })),
-  });
+    { headers: { "Cache-Control": "private, no-store" } }
+  );
 }

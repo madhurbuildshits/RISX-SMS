@@ -8,41 +8,65 @@ datasource db {
 }
 
 model User {
-  id                 String    @id @default(cuid())
-  name               String
-  email              String    @unique
-  passwordHash       String
-  role               String    @default("USER") // USER | ADMIN
-  telegramId         String?   @unique
-  telegramUsername   String?
-  telegramState      String?
-  balance            Float     @default(0)
-  currency           String    @default("INR")
-  apiKey             String    @unique
-  referralCode       String    @unique
-  referredById       String?
-  referredBy         User?     @relation("UserReferrals", fields: [referredById], references: [id])
-  referrals          User[]    @relation("UserReferrals")
-  soundOnCode        Boolean   @default(true)
-  soundOnNumber      Boolean   @default(true)
-  emailNotifications Boolean   @default(false)
-  webhookUrl         String?
-  webhookEnabled     Boolean   @default(false)
-  webhookSecret      String?
-  webhookFailCount   Int       @default(0)
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
+  id                   String    @id @default(cuid())
+  name                 String
+  email                String    @unique
+  passwordHash         String
+  passwordUpdatedAt    DateTime?
+  role                 String    @default("USER") // USER | ADMIN
+  twoFactorEnabled     Boolean   @default(false)
+  twoFactorSecretEnc   String?
+  twoFactorBackupCodes String?
+  twoFactorLastStep    Int?
+  telegramId           String?   @unique
+  telegramUsername     String?
+  telegramState        String?
+  balance              Decimal   @default(0) @db.Decimal(14, 2)
+  currency             String    @default("INR")
+  apiKey               String    @unique
+  referralCode         String    @unique
+  referredById         String?
+  referredBy           User?     @relation("UserReferrals", fields: [referredById], references: [id])
+  referrals            User[]    @relation("UserReferrals")
+  soundOnCode          Boolean   @default(true)
+  soundOnNumber        Boolean   @default(true)
+  emailNotifications   Boolean   @default(false)
+  webhookUrl           String?
+  webhookEnabled       Boolean   @default(false)
+  webhookSecret        String?
+  webhookFailCount     Int       @default(0)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
-  orders             Order[]
-  transactions       Transaction[]
-  depositRequests    DepositRequest[]
-  giftRedemptions    GiftRedemption[]
+  orders               Order[]
+  transactions         Transaction[]
+  depositRequests      DepositRequest[]
+  giftRedemptions      GiftRedemption[]
   commissionsEarned    Commission[]         @relation("CommissionReferrer")
   commissionsGenerated Commission[]         @relation("CommissionReferee")
   webhookDeliveries    WebhookDelivery[]
   passwordResetTokens  PasswordResetToken[]
+  sessions             Session[]
+  auditLogs            SecurityAuditLog[]
 
   @@index([telegramUsername])
+}
+
+model Session {
+  id            String    @id @default(cuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash     String    @unique
+  mfaVerified   Boolean   @default(false)
+  ipAddress     String?
+  userAgent     String?
+  expiresAt     DateTime
+  lastRotatedAt DateTime  @default(now())
+  revokedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([expiresAt])
 }
 
 model PasswordResetToken {
@@ -82,8 +106,8 @@ model Order {
   phoneNumber          String?
   providerId           Int?
   operatorId           String?
-  upstreamPrice        Float     @default(0)
-  sellPrice            Float
+  upstreamPrice        Decimal   @default(0) @db.Decimal(14, 2)
+  sellPrice            Decimal   @db.Decimal(14, 2)
   currency             String    @default("INR")
   multiSms             Boolean   @default(false)
   status               String    @default("pending") // pending | active | waiting_next | completed | cancelled | expired | failed
@@ -105,48 +129,54 @@ model Order {
 }
 
 model Transaction {
-  id            String   @id @default(cuid())
-  userId        String
-  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type          String   // DEPOSIT | SPEND | REFUND | COMMISSION | BONUS | ADMIN_CREDIT
-  amount        Float    // signed or magnitude depending on type; we store positive magnitude + signed display
-  balanceBefore Float
-  balanceAfter  Float
-  description   String
-  referenceId   String?
-  createdAt     DateTime @default(now())
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type           String   // DEPOSIT | SPEND | REFUND | COMMISSION | BONUS | ADMIN_CREDIT
+  amount         Decimal  @db.Decimal(14, 2)
+  balanceBefore  Decimal  @db.Decimal(14, 2)
+  balanceAfter   Decimal  @db.Decimal(14, 2)
+  description    String
+  referenceId    String?
+  idempotencyKey String?  @unique
+  createdAt      DateTime @default(now())
 
   @@index([userId, createdAt])
   @@index([userId, type, createdAt])
 }
 
 model DepositRequest {
-  id            String    @id @default(cuid())
-  userId        String
-  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  method        String    // UPI | CRYPTO
-  amount        Float
-  feeAmount     Float     @default(0)
-  referenceCode String
-  status        String    @default("PENDING") // PENDING | APPROVED | REJECTED
-  adminNote     String?
-  reviewedAt    DateTime?
-  createdAt     DateTime  @default(now())
+  id                  String    @id @default(cuid())
+  userId              String
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  method              String    // UPI | CRYPTO
+  amount              Decimal   @db.Decimal(14, 2)
+  feeAmount           Decimal   @default(0) @db.Decimal(14, 2)
+  referenceCode       String
+  normalizedReference String?
+  activeReferenceKey  String?   @unique
+  status              String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  adminNote           String?
+  reviewedByUserId    String?
+  verificationMeta    String?
+  reviewedAt          DateTime?
+  createdAt           DateTime  @default(now())
 
   @@index([status, createdAt])
   @@index([userId, createdAt])
   @@index([referenceCode])
+  @@index([normalizedReference])
 }
 
 model GiftCode {
-  id         String           @id @default(cuid())
-  code       String           @unique
-  amount     Float
-  maxUses    Int              @default(100)
-  usedCount  Int              @default(0)
-  active     Boolean          @default(true)
-  expiresAt  DateTime?
-  createdAt  DateTime         @default(now())
+  id        String           @id @default(cuid())
+  code      String           @unique
+  amount    Decimal          @db.Decimal(14, 2)
+  maxUses   Int              @default(100)
+  usedCount Int              @default(0)
+  active    Boolean          @default(true)
+  expiresAt DateTime?
+  createdAt DateTime         @default(now())
 
   redemptions GiftRedemption[]
 }
@@ -171,9 +201,9 @@ model Commission {
   orderId          Int?     @unique
   depositId        String?  @unique
   serviceCode      String
-  orderAmount      Float
-  ratePercent      Float    @default(20)
-  commissionAmount Float
+  orderAmount      Decimal  @db.Decimal(14, 2)
+  ratePercent      Decimal  @default(20) @db.Decimal(5, 2)
+  commissionAmount Decimal  @db.Decimal(14, 2)
   createdAt        DateTime @default(now())
 
   @@index([referrerId, createdAt])
@@ -195,19 +225,19 @@ model WebhookDelivery {
 }
 
 model SystemConfig {
-  id                 Int      @id @default(1)
-  siteName           String   @default("RISX-SMS")
-  upstreamApiUrl     String   @default("https://sastasms.pro/stubs/handler_api.php")
-  upstreamApiKey     String   @default("")
-  markupPercent      Float    @default(20)
-  minMarkupInr       Float    @default(0)
-  affiliatePercent   Float    @default(20)
-  upiId              String   @default("risxsms@upi")
-  upiNote            String   @default("Pay via any UPI app and submit your 12-digit UTR number.")
-  cryptoAddress      String   @default("TYourUSDTTRC20AddressHere")
-  cryptoFeePercent   Float    @default(3)
-  supportTelegram    String   @default("@RISXSMS_Support")
-  supportWhatsapp    String   @default("+91 9000000000")
+  id                    Int      @id @default(1)
+  siteName              String   @default("RISX-SMS")
+  upstreamApiUrl        String   @default("https://sastasms.pro/stubs/handler_api.php")
+  upstreamApiKey        String   @default("")
+  markupPercent         Decimal  @default(20) @db.Decimal(7, 2)
+  minMarkupInr          Decimal  @default(0) @db.Decimal(14, 2)
+  affiliatePercent      Decimal  @default(20) @db.Decimal(5, 2)
+  upiId                 String   @default("risxsms@upi")
+  upiNote               String   @default("Pay via any UPI app and submit your 12-digit UTR number.")
+  cryptoAddress         String   @default("TYourUSDTTRC20AddressHere")
+  cryptoFeePercent      Decimal  @default(3) @db.Decimal(5, 2)
+  supportTelegram       String   @default("@RISXSMS_Support")
+  supportWhatsapp       String   @default("+91 9000000000")
   supportEmail          String   @default("support@risxsms.local")
   serviceNoticesJson    String   @default("{}")
   telegramBotToken      String   @default("")
@@ -215,4 +245,56 @@ model SystemConfig {
   telegramWebhookSecret String   @default("")
   telegramAdminIds      String   @default("")
   updatedAt             DateTime @updatedAt
+}
+
+model TelegramProcessedUpdate {
+  updateId    BigInt   @id
+  processedAt DateTime @default(now())
+}
+
+model RateLimitBucket {
+  key     String   @id
+  count   Int      @default(0)
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+model SecurityAuditLog {
+  id           String   @id @default(cuid())
+  action       String
+  actorUserId  String?
+  actorUser    User?    @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  targetUserId String?
+  ipAddress    String?
+  userAgent    String?
+  status       String   // SUCCESS | FAILURE | BLOCKED
+  metadataJson String   @default("{}")
+  createdAt    DateTime @default(now())
+
+  @@index([action, createdAt])
+  @@index([actorUserId, createdAt])
+}
+
+model VerifiedUpiPayment {
+  id               String    @id @default(cuid())
+  provider         String    @default("FAMPAY_EMAIL")
+  mailbox          String
+  imapUid          Int?
+  emailMessageId   String    @unique
+  utr              String?
+  transactionId    String?
+  utrKey           String?   @unique
+  transactionIdKey String?   @unique
+  amount           Decimal   @db.Decimal(14, 2)
+  senderEmail      String
+  authVerified     Boolean   @default(false)
+  receivedAt       DateTime
+  claimedDepositId String?   @unique
+  claimedAt        DateTime?
+  rawSummary       String?
+  createdAt        DateTime  @default(now())
+
+  @@index([mailbox, imapUid])
+  @@index([claimedDepositId, receivedAt])
 }

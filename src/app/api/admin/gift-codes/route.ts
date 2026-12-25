@@ -1,14 +1,26 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
+import { requireAdminSession } from "@/lib/auth";
+import { readJsonBodyWithLimit, verifyCsrfRequest } from "@/lib/csrf";
+import { decimalToNumber, isValidMoneyInput, toDecimal } from "@/lib/money";
 import { prisma } from "@/lib/prisma";
+import { logSecurityEvent } from "@/lib/audit";
 
 export async function POST(request: Request) {
-  const admin = await getSessionUser();
-  if (!admin || admin.role !== "ADMIN") {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  const csrfErr = verifyCsrfRequest(request, { requireJsonContentType: true });
+  if (csrfErr) return csrfErr;
 
-  const body = await request.json();
+  const adminCheck = await requireAdminSession();
+  if (!adminCheck.ok) return adminCheck.response;
+  const admin = adminCheck.ctx.user;
+
+  const bodyRes = await readJsonBodyWithLimit<{
+    toggleId?: unknown;
+    code?: unknown;
+    amount?: unknown;
+    maxUses?: unknown;
+  }>(request, 8192);
+  if (!bodyRes.ok) return bodyRes.response;
+  const body = bodyRes.data;
 
   if (body.toggleId) {
     const existing = await prisma.giftCode.findUnique({ where: { id: String(body.toggleId) } });
@@ -17,23 +29,56 @@ export async function POST(request: Request) {
       where: { id: existing.id },
       data: { active: !existing.active },
     });
-    return NextResponse.json({ giftCode: updated });
+    await logSecurityEvent({
+      action: "ADMIN_GIFT_CODE_TOGGLED",
+      status: "SUCCESS",
+      actorUserId: admin.id,
+      request,
+      metadata: { giftCodeId: existing.id, active: updated.active },
+    });
+    return NextResponse.json({
+      giftCode: { ...updated, amount: decimalToNumber(updated.amount) },
+    });
   }
 
   const code = String(body.code || "").trim().toUpperCase();
-  const amount = Number(body.amount);
-  const maxUses = Math.max(1, Number(body.maxUses) || 100);
+  const parsedAmount = isValidMoneyInput(body.amount, { minPaise: 100, maxPaise: 1_000_000 });
+  const maxUses = Number(body.maxUses ?? 100);
 
-  if (!code || code.length < 3) {
-    return NextResponse.json({ error: "Gift code must be at least 3 characters" }, { status: 400 });
+  if (!/^[A-Z0-9_-]{3,40}$/.test(code)) {
+    return NextResponse.json(
+      { error: "Gift code must be 3–40 alphanumeric characters" },
+      { status: 400 }
+    );
   }
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return NextResponse.json({ error: "Amount must be positive" }, { status: 400 });
+  if (!parsedAmount.ok) {
+    return NextResponse.json({ error: parsedAmount.error }, { status: 400 });
+  }
+  if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100_000) {
+    return NextResponse.json(
+      { error: "maxUses must be an integer between 1 and 100,000" },
+      { status: 400 }
+    );
   }
 
-  const giftCode = await prisma.giftCode.create({
-    data: { code, amount, maxUses, active: true },
-  });
+  try {
+    const giftCode = await prisma.giftCode.create({
+      data: { code, amount: toDecimal(parsedAmount.paise), maxUses, active: true },
+    });
 
-  return NextResponse.json({ giftCode }, { status: 201 });
+    await logSecurityEvent({
+      action: "ADMIN_GIFT_CODE_CREATED",
+      status: "SUCCESS",
+      actorUserId: admin.id,
+      request,
+      metadata: { giftCodeId: giftCode.id, code: giftCode.code, amount: parsedAmount.amount, maxUses },
+    });
+
+    return NextResponse.json(
+      { giftCode: { ...giftCode, amount: decimalToNumber(giftCode.amount) } },
+      { status: 201 }
+    );
+  } catch {
+    return NextResponse.json({ error: "Gift code already exists" }, { status: 409 });
+  }
 }

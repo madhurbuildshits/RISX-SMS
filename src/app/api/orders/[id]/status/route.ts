@@ -1,7 +1,14 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
+import { readJsonBodyWithLimit, verifyCsrfRequest } from "@/lib/csrf";
+import { decimalToNumber } from "@/lib/money";
 import { prisma } from "@/lib/prisma";
 import { syncOrderWithUpstream, updateOrderStatusForUser } from "@/lib/orders";
+import {
+  consumeRateLimit,
+  getClientIp,
+  rateLimitExceededResponse,
+} from "@/lib/rate-limit";
 
 export async function GET(
   _request: Request,
@@ -9,61 +16,77 @@ export async function GET(
 ) {
   const { id } = await params;
   const orderId = Number(id);
-  if (!Number.isInteger(orderId)) {
+  if (!Number.isInteger(orderId) || orderId <= 0) {
     return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
   }
 
-  const [user, existing] = await Promise.all([
-    getSessionUser(),
-    prisma.order.findUnique({ where: { id: orderId } }),
-  ]);
+  const user = await getSessionUser();
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!existing || existing.userId !== user.id) {
+
+  const existing = await prisma.order.findFirst({
+    where: { id: orderId, userId: user.id },
+  });
+  if (!existing) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
   const synced = await syncOrderWithUpstream(orderId);
   const balance =
     synced && synced.refunded && !existing.refunded
-      ? (
-          await prisma.user.findUnique({
-            where: { id: user.id },
-            select: { balance: true },
-          })
-        )?.balance ?? user.balance
+      ? decimalToNumber(
+          (
+            await prisma.user.findUnique({
+              where: { id: user.id },
+              select: { balance: true },
+            })
+          )?.balance ?? user.balance
+        )
       : user.balance;
 
-  return NextResponse.json({
-    order: synced,
-    balance,
-  });
+  return NextResponse.json(
+    {
+      order: synced,
+      balance,
+    },
+    { headers: { "Cache-Control": "private, no-store" } }
+  );
 }
 
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const csrfErr = verifyCsrfRequest(request, { requireJsonContentType: true });
+  if (csrfErr) return csrfErr;
+
   const { id } = await params;
   const orderId = Number(id);
-  if (!Number.isInteger(orderId)) {
+  if (!Number.isInteger(orderId) || orderId <= 0) {
     return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
   }
 
-  const [user, order, body] = await Promise.all([
-    getSessionUser(),
-    prisma.order.findUnique({ where: { id: orderId } }),
-    request.json().catch(() => ({})),
-  ]);
+  const user = await getSessionUser();
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!order || order.userId !== user.id) {
+
+  const ip = getClientIp(request);
+  const rl = await consumeRateLimit(`order:status:${user.id}:${ip}`, 60, 60 * 1000);
+  if (!rl.allowed) return rateLimitExceededResponse(rl);
+
+  const bodyRes = await readJsonBodyWithLimit<{ status?: unknown }>(request, 4096);
+  if (!bodyRes.ok) return bodyRes.response;
+
+  const order = await prisma.order.findFirst({
+    where: { id: orderId, userId: user.id },
+  });
+  if (!order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  const statusAction = Number((body as { status?: unknown }).status);
+  const statusAction = Number(bodyRes.data.status);
 
   const res = await updateOrderStatusForUser({ order, statusAction });
   if (!res.ok) {

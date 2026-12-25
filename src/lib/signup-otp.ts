@@ -1,12 +1,13 @@
 import crypto from "crypto";
 import { prisma } from "./prisma";
+import { getOtpHmacSecret } from "./secrets";
 
 const OTP_TTL_MS = 1000 * 60 * 10; // 10 minutes
 const OTP_COOLDOWN_MS = 1000 * 45; // 45 seconds
 const MAX_OTP_ATTEMPTS = 5;
 
 function hashOtpCode(email: string, code: string): string {
-  const secret = process.env.AUTH_SECRET || "risxsms-dev-otp-secret";
+  const secret = getOtpHmacSecret();
   return crypto
     .createHmac("sha256", secret)
     .update(`${email.trim().toLowerCase()}:${code.trim()}`)

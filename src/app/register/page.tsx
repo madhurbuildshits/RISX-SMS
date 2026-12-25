@@ -198,10 +198,10 @@ function RegisterForm() {
               <input
                 type={showPw ? "text" : "password"}
                 required
-                minLength={6}
+                minLength={10}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
+                placeholder="Min 10 chars (upper, lower, number/symbol)"
                 className="w-full px-3.5 h-10 pr-10 rounded-lg border text-sm outline-none"
                 style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)", color: "var(--fg)" }}
               />

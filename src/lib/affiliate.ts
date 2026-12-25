@@ -1,5 +1,11 @@
 import { Prisma } from "@prisma/client";
-import { round2 } from "./currency";
+import {
+  addPaise,
+  decimalToNumber,
+  percentOfPaise,
+  toDecimal,
+  toPaise,
+} from "./money";
 
 export interface DepositCommissionResult {
   referrerId: string;
@@ -24,7 +30,8 @@ export async function awardDepositReferralCommission(
     ratePercent: number;
   }
 ): Promise<DepositCommissionResult | null> {
-  if (params.ratePercent <= 0 || params.depositAmount <= 0) return null;
+  const depositPaise = toPaise(params.depositAmount);
+  if (params.ratePercent <= 0 || depositPaise <= 0) return null;
 
   const existing = await tx.commission.findUnique({
     where: { depositId: params.depositId },
@@ -38,21 +45,21 @@ export async function awardDepositReferralCommission(
   });
   if (!referee?.referredById || referee.referredById === referee.id) return null;
 
-  const commissionAmount = round2(params.depositAmount * (params.ratePercent / 100));
-  if (commissionAmount <= 0) return null;
+  const commissionPaise = percentOfPaise(depositPaise, params.ratePercent);
+  if (commissionPaise <= 0) return null;
 
-  const referrer = await tx.user.findUnique({
-    where: { id: referee.referredById },
-    select: { id: true, balance: true, telegramId: true },
-  });
+  const lockedReferrers = await tx.$queryRaw<
+    Array<{ id: string; balance: Prisma.Decimal; telegramId: string | null }>
+  >`SELECT id, balance, "telegramId" FROM "User" WHERE id = ${referee.referredById} FOR UPDATE`;
+  const referrer = lockedReferrers[0];
   if (!referrer) return null;
 
-  const balanceBefore = round2(referrer.balance);
-  const balanceAfter = round2(balanceBefore + commissionAmount);
+  const beforePaise = toPaise(referrer.balance);
+  const afterPaise = addPaise(beforePaise, commissionPaise);
 
   await tx.user.update({
     where: { id: referrer.id },
-    data: { balance: balanceAfter },
+    data: { balance: toDecimal(afterPaise) },
   });
 
   await tx.commission.create({
@@ -61,9 +68,9 @@ export async function awardDepositReferralCommission(
       refereeId: referee.id,
       depositId: params.depositId,
       serviceCode: `${params.method} DEPOSIT`,
-      orderAmount: params.depositAmount,
-      ratePercent: params.ratePercent,
-      commissionAmount,
+      orderAmount: toDecimal(depositPaise),
+      ratePercent: new Prisma.Decimal(params.ratePercent.toFixed(2)),
+      commissionAmount: toDecimal(commissionPaise),
     },
   });
 
@@ -71,11 +78,12 @@ export async function awardDepositReferralCommission(
     data: {
       userId: referrer.id,
       type: "COMMISSION",
-      amount: commissionAmount,
-      balanceBefore,
-      balanceAfter,
+      amount: toDecimal(commissionPaise),
+      balanceBefore: toDecimal(beforePaise),
+      balanceAfter: toDecimal(afterPaise),
       description: `Referral ${params.ratePercent}% bonus on ${params.method} deposit`,
       referenceId: params.depositId,
+      idempotencyKey: `commission:${params.depositId}`,
     },
   });
 
@@ -84,7 +92,7 @@ export async function awardDepositReferralCommission(
     referrerTelegramId: referrer.telegramId,
     refereeName: referee.name,
     ratePercent: params.ratePercent,
-    commissionAmount,
-    newReferrerBalance: balanceAfter,
+    commissionAmount: decimalToNumber(toDecimal(commissionPaise)),
+    newReferrerBalance: decimalToNumber(toDecimal(afterPaise)),
   };
 }

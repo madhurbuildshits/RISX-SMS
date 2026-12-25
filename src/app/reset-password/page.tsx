@@ -67,8 +67,8 @@ function ResetPasswordForm() {
     e.preventDefault();
     setError("");
 
-    if (password.length < 6) {
-      setError("Password must be at least 6 characters");
+    if (password.length < 10) {
+      setError("Password must be at least 10 characters");
       return;
     }
     if (password !== confirmPassword) {
@@ -202,10 +202,10 @@ function ResetPasswordForm() {
             <input
               type={showPw ? "text" : "password"}
               required
-              minLength={6}
+              minLength={10}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 6 characters"
+              placeholder="Min 10 chars (upper, lower, number/symbol)"
               className="w-full h-10 pl-10 pr-10 rounded-lg border text-sm outline-none focus:border-[var(--primary)] transition-colors"
               style={{
                 backgroundColor: "var(--card-2)",
@@ -240,7 +240,7 @@ function ResetPasswordForm() {
             <input
               type={showConfirmPw ? "text" : "password"}
               required
-              minLength={6}
+              minLength={10}
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               placeholder="Re-enter your new password"

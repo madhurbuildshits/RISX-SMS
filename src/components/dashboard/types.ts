@@ -55,7 +55,6 @@ export interface CountryOffer {
   country_name: string;
   flag?: string;
   price: number;
-  upstream_price: number;
   qty: number;
 }
 

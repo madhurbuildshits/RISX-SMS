@@ -1162,8 +1162,8 @@ export function SettingsTab({
           <input
             type="password"
             required
-            minLength={6}
-            placeholder="New password"
+            minLength={10}
+            placeholder="New password (min 10 chars)"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
             className="px-3.5 h-10 rounded-lg border text-sm"

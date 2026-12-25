@@ -82,6 +82,15 @@ async function sendTransactionalEmail(params: EmailPayload): Promise<EmailResult
   return { sent: false, error: "No email provider configured" };
 }
 
+function escapeHtmlEmail(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export async function sendPasswordResetEmail(params: {
   to: string;
   name: string;
@@ -89,6 +98,9 @@ export async function sendPasswordResetEmail(params: {
   siteName?: string;
 }): Promise<EmailResult> {
   const site = params.siteName || process.env.NEXT_PUBLIC_SITE_NAME || "RISX-SMS";
+  const safeSite = escapeHtmlEmail(site);
+  const safeName = escapeHtmlEmail(params.name);
+  const safeUrl = escapeHtmlEmail(params.resetUrl);
   const subject = `${site} password reset link`;
   const text = [
     `Hi ${params.name},`,
@@ -102,17 +114,17 @@ export async function sendPasswordResetEmail(params: {
 
   const html = `
     <div style="font-family:Inter,system-ui,sans-serif;max-width:520px;margin:0 auto;padding:24px;background:#0b0d14;color:#eef0f5;border-radius:12px;">
-      <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Reset your ${site} password</h2>
+      <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Reset your ${safeSite} password</h2>
       <p style="margin:0 0 16px;color:#a3a9b8;font-size:14px;line-height:1.6;">
-        Hi ${params.name}, we received a request to reset your account password. This link expires in 30 minutes.
+        Hi ${safeName}, we received a request to reset your account password. This link expires in 30 minutes.
       </p>
       <p style="margin:0 0 20px;">
-        <a href="${params.resetUrl}" style="display:inline-block;padding:10px 18px;background:#3b82f6;color:#ffffff;text-decoration:none;border-radius:8px;font-size:14px;font-weight:500;">
+        <a href="${safeUrl}" style="display:inline-block;padding:10px 18px;background:#3b82f6;color:#ffffff;text-decoration:none;border-radius:8px;font-size:14px;font-weight:500;">
           Reset password
         </a>
       </p>
       <p style="margin:0;color:#7a8296;font-size:12px;word-break:break-all;">
-        Or copy this URL: ${params.resetUrl}
+        Or copy this URL: ${safeUrl}
       </p>
     </div>
   `;
@@ -127,6 +139,9 @@ export async function sendSignupOtpEmail(params: {
   siteName?: string;
 }): Promise<EmailResult> {
   const site = params.siteName || process.env.NEXT_PUBLIC_SITE_NAME || "RISX-SMS";
+  const safeSite = escapeHtmlEmail(site);
+  const safeName = escapeHtmlEmail(params.name);
+  const safeOtp = escapeHtmlEmail(params.otp);
   const subject = `${params.otp} is your ${site} verification code`;
   const text = [
     `Hi ${params.name},`,
@@ -139,13 +154,13 @@ export async function sendSignupOtpEmail(params: {
 
   const html = `
     <div style="font-family:Inter,system-ui,sans-serif;max-width:520px;margin:0 auto;padding:24px;background:#0b0d14;color:#eef0f5;border-radius:12px;">
-      <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Verify your ${site} email</h2>
+      <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Verify your ${safeSite} email</h2>
       <p style="margin:0 0 16px;color:#a3a9b8;font-size:14px;line-height:1.6;">
-        Hi ${params.name}, enter the verification code below to finish creating your account. It expires in 10 minutes.
+        Hi ${safeName}, enter the verification code below to finish creating your account. It expires in 10 minutes.
       </p>
       <div style="margin:0 0 20px;padding:14px 18px;background:#11141c;border:1px solid #262c3d;border-radius:8px;text-align:center;">
         <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:600;letter-spacing:8px;color:#ffffff;">
-          ${params.otp}
+          ${safeOtp}
         </span>
       </div>
       <p style="margin:0;color:#7a8296;font-size:12px;">

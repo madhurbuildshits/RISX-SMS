@@ -19,11 +19,19 @@ if (process.env.VERCEL === "1") {
   );
 
   if (pgUrl) {
-    console.log("Running prisma db push against production PostgreSQL...");
-    run("npx prisma db push --skip-generate", {
-      ...process.env,
-      DATABASE_URL: pgUrl,
-    });
+    const dbEnv = { ...process.env, DATABASE_URL: pgUrl };
+    console.log("Applying idempotent security hardening SQL migration...");
+    run(
+      "npx prisma db execute --file prisma/migrations/security_hardening/migration.sql --schema prisma/schema.prisma",
+      dbEnv
+    );
+    console.log("Applying FamApp auto-verification SQL migration...");
+    run(
+      "npx prisma db execute --file prisma/migrations/fampay_auto_verify/migration.sql --schema prisma/schema.prisma",
+      dbEnv
+    );
+    console.log("Syncing Prisma schema against production PostgreSQL...");
+    run("npx prisma db push --skip-generate", dbEnv);
   } else {
     console.warn("No PostgreSQL URL found in Vercel build env; skipping prisma db push.");
   }

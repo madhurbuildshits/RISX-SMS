@@ -88,7 +88,12 @@ export function DepositModal({
         showToast(data.error || "Failed to submit deposit", "error");
         return;
       }
-      showToast("Deposit request submitted for approval", "success");
+      showToast(
+        data.autoApproved
+          ? "Payment verified & funds credited instantly!"
+          : "Deposit request submitted for approval",
+        "success"
+      );
       setReferenceCode("");
       onSubmitted();
       onClose();

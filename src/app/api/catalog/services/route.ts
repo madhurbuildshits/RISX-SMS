@@ -1,11 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchUpstreamServices } from "@/lib/sastasms";
 import { getSystemConfig, parseServiceNotices } from "@/lib/config";
+import {
+  consumeRateLimit,
+  getClientIp,
+  rateLimitExceededResponse,
+} from "@/lib/rate-limit";
 
 export async function GET(request: NextRequest) {
   const sp = request.nextUrl.searchParams;
   const refresh = sp.get("refresh") === "1";
-  const q = (sp.get("q") || "").trim().toLowerCase();
+  if (refresh) {
+    const ip = getClientIp(request);
+    const rl = await consumeRateLimit(`catalog:services:refresh:${ip}`, 10, 60 * 1000);
+    if (!rl.allowed) return rateLimitExceededResponse(rl);
+  }
+
+  const q = (sp.get("q") || "").trim().slice(0, 64).toLowerCase();
   const limitParam = Number(sp.get("limit") || 0);
 
   const [servicesRes, cfg] = await Promise.all([

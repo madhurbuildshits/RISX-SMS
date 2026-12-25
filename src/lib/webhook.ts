@@ -1,36 +1,13 @@
 import crypto from "crypto";
 import { prisma } from "./prisma";
+import {
+  isValidPublicHttpsUrlSync,
+  postJsonToPinnedHttpsUrl,
+  resolveAndValidatePublicHttpsUrl,
+} from "./ssrf";
 
 export function isValidPublicWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:") {
-      return { valid: false, reason: "Webhook URL must use https://" };
-    }
-    if (parsed.username || parsed.password) {
-      return { valid: false, reason: "Credentials in webhook URL are not allowed" };
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "0.0.0.0" ||
-      host === "::1" ||
-      host.startsWith("10.") ||
-      host.startsWith("192.168.") ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host.endsWith(".local")
-    ) {
-      return { valid: false, reason: "Private or localhost webhook URLs are not allowed" };
-    }
-    const port = parsed.port;
-    if (port && ["22", "25", "3306", "5432", "6379"].includes(port)) {
-      return { valid: false, reason: "Restricted port in webhook URL" };
-    }
-    return { valid: true };
-  } catch {
-    return { valid: false, reason: "Invalid URL format" };
-  }
+  return isValidPublicHttpsUrlSync(rawUrl);
 }
 
 export interface WebhookSmsPayload {
@@ -66,15 +43,20 @@ export async function dispatchUserWebhook(params: {
   if (params.event === "sms" && !user.webhookEnabled) {
     return { skipped: true, reason: "Webhook disabled" };
   }
+  if (!user.webhookSecret) {
+    return { skipped: true, reason: "Webhook signing secret not configured" };
+  }
 
-  const check = isValidPublicWebhookUrl(user.webhookUrl);
-  if (!check.valid) {
-    return { skipped: true, reason: check.reason };
+  const resolved = await resolveAndValidatePublicHttpsUrl(user.webhookUrl);
+  if (!resolved.ok) {
+    return { skipped: true, reason: resolved.reason };
   }
 
   const rawBody = JSON.stringify(params.payload);
-  const secret = user.webhookSecret || "unconfigured";
-  const sigHex = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const sigHex = crypto
+    .createHmac("sha256", user.webhookSecret)
+    .update(rawBody)
+    .digest("hex");
   const deliveryId = crypto.randomUUID();
   const timestamp = String(Math.floor(Date.now() / 1000));
 
@@ -84,14 +66,14 @@ export async function dispatchUserWebhook(params: {
   let errorMessage: string | null = null;
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(user.webhookUrl, {
-      method: "POST",
-      redirect: "manual",
-      signal: controller.signal,
+    const res = await postJsonToPinnedHttpsUrl({
+      url: resolved.url,
+      pinnedIp: resolved.pinnedIp,
+      pinnedFamily: resolved.pinnedFamily,
+      timeoutMs: 8000,
       headers: {
         "Content-Type": "application/json",
+        "User-Agent": "RISX-SMS-Webhook/1.0",
         "X-Signature": sigHex,
         "X-Webhook-Signature": `sha256=${sigHex}`,
         "X-Webhook-Delivery": deliveryId,
@@ -101,14 +83,13 @@ export async function dispatchUserWebhook(params: {
       },
       body: rawBody,
     });
-    clearTimeout(timer);
-    statusCode = res.status;
-    success = res.status >= 200 && res.status < 300;
+    statusCode = res.statusCode;
+    success = res.statusCode >= 200 && res.statusCode < 300;
     if (!success) {
-      errorMessage = `HTTP ${res.status} (redirects not followed)`;
+      errorMessage = `HTTP ${res.statusCode} (redirects not followed)`;
     }
   } catch (err) {
-    errorMessage = err instanceof Error ? err.message : "Delivery failed";
+    errorMessage = err instanceof Error ? err.message.slice(0, 200) : "Delivery failed";
   }
 
   const durationMs = Date.now() - start;
@@ -117,10 +98,10 @@ export async function dispatchUserWebhook(params: {
     data: {
       userId: user.id,
       event: params.event,
-      payloadJson: rawBody,
+      payloadJson: rawBody.slice(0, 4000),
       statusCode,
       success,
-      errorMessage,
+      errorMessage: errorMessage ? errorMessage.slice(0, 250) : null,
       durationMs,
     },
   });
@@ -133,14 +114,17 @@ export async function dispatchUserWebhook(params: {
       });
     }
   } else if (params.event === "sms") {
-    const nextFail = user.webhookFailCount + 1;
-    await prisma.user.update({
+    const updated = await prisma.user.update({
       where: { id: user.id },
-      data: {
-        webhookFailCount: nextFail,
-        webhookEnabled: nextFail >= 50 ? false : user.webhookEnabled,
-      },
+      data: { webhookFailCount: { increment: 1 } },
+      select: { webhookFailCount: true },
     });
+    if (updated.webhookFailCount >= 50) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { webhookEnabled: false },
+      });
+    }
   }
 
   return { success, statusCode, errorMessage, durationMs, deliveryId };

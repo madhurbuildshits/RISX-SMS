@@ -1,8 +1,11 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
-import { getSystemConfig } from "@/lib/config";
+import { requireAdminSession } from "@/lib/auth";
+import { clearSystemConfigCache, getSystemConfig } from "@/lib/config";
+import { getAllowedAppOrigins, readJsonBodyWithLimit, verifyCsrfRequest } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
+import { encryptSecretValue } from "@/lib/secrets";
+import { logSecurityEvent } from "@/lib/audit";
 import {
   getTelegramMe,
   setTelegramMyCommands,
@@ -10,14 +13,21 @@ import {
 } from "@/lib/telegram";
 
 export async function POST(request: Request) {
-  const admin = await getSessionUser();
-  if (!admin || admin.role !== "ADMIN") {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  const csrfErr = verifyCsrfRequest(request, { requireJsonContentType: true });
+  if (csrfErr) return csrfErr;
 
-  const body = await request.json().catch(() => ({}));
+  const adminCheck = await requireAdminSession();
+  if (!adminCheck.ok) return adminCheck.response;
+  const admin = adminCheck.ctx.user;
+
+  const parsed = await readJsonBodyWithLimit<{
+    telegramBotToken?: string;
+    baseUrl?: string;
+  }>(request, 16_384);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
+
   const cfg = await getSystemConfig();
-
   const token =
     typeof body.telegramBotToken === "string" && body.telegramBotToken.trim()
       ? body.telegramBotToken.trim()
@@ -31,13 +41,27 @@ export async function POST(request: Request) {
   }
 
   const secret =
-    cfg.effectiveTelegramWebhookSecret || crypto.randomBytes(24).toString("hex");
+    cfg.effectiveTelegramWebhookSecret && cfg.effectiveTelegramWebhookSecret.length >= 16
+      ? cfg.effectiveTelegramWebhookSecret
+      : crypto.randomBytes(24).toString("hex");
 
   const reqUrl = new URL(request.url);
-  const customBaseUrl =
-    typeof body.baseUrl === "string" && body.baseUrl.trim()
-      ? body.baseUrl.trim().replace(/\/+$/, "")
-      : reqUrl.origin;
+  let customBaseUrl = reqUrl.origin;
+  if (typeof body.baseUrl === "string" && body.baseUrl.trim()) {
+    try {
+      const targetOrigin = new URL(body.baseUrl.trim()).origin.toLowerCase();
+      const allowedOrigins = getAllowedAppOrigins(request);
+      if (!allowedOrigins.has(targetOrigin)) {
+        return NextResponse.json(
+          { error: "baseUrl must match an allowed application origin" },
+          { status: 400 }
+        );
+      }
+      customBaseUrl = targetOrigin;
+    } catch {
+      return NextResponse.json({ error: "Invalid baseUrl" }, { status: 400 });
+    }
+  }
 
   if (!customBaseUrl.startsWith("https://")) {
     return NextResponse.json(
@@ -72,16 +96,26 @@ export async function POST(request: Request) {
   await prisma.systemConfig.upsert({
     where: { id: 1 },
     update: {
-      telegramBotToken: token,
-      telegramWebhookSecret: secret,
+      telegramBotToken: encryptSecretValue(token),
+      telegramWebhookSecret: encryptSecretValue(secret),
       ...(botUsername ? { telegramBotUsername: botUsername } : {}),
     },
     create: {
       id: 1,
-      telegramBotToken: token,
-      telegramWebhookSecret: secret,
+      telegramBotToken: encryptSecretValue(token),
+      telegramWebhookSecret: encryptSecretValue(secret),
       telegramBotUsername: botUsername,
     },
+  });
+
+  clearSystemConfigCache();
+
+  await logSecurityEvent({
+    action: "TELEGRAM_WEBHOOK_REGISTERED",
+    status: "SUCCESS",
+    actorUserId: admin.id,
+    request,
+    metadata: { botUsername, webhookUrl },
   });
 
   return NextResponse.json({

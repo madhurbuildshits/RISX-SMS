@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import Image from "next/image";
 import {
   Shield,
   Key,
@@ -85,6 +86,11 @@ export default function AdminPage() {
   const { showToast } = useToast();
   const [data, setData] = useState<AdminOverview | null>(null);
   const [forbidden, setForbidden] = useState(false);
+  const [twoFactorState, setTwoFactorState] = useState<"none" | "setup_required" | "verify_required">("none");
+  const [twoFactorSetup, setTwoFactorSetup] = useState<{ secret: string; qrDataUrl: string } | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+  const [twoFactorBusy, setTwoFactorBusy] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [upstreamApiUrl, setUpstreamApiUrl] = useState("");
@@ -143,10 +149,24 @@ export default function AdminPage() {
       const qs = params.toString();
       const res = await fetch(`/api/admin/overview${qs ? `?${qs}` : ""}`);
       if (res.status === 403 || res.status === 401) {
-        setForbidden(true);
+        const errJson = await res.json().catch(() => ({}));
+        if (errJson?.code === "ADMIN_2FA_SETUP_REQUIRED") {
+          setTwoFactorState("setup_required");
+          const setupRes = await fetch("/api/admin/2fa/setup");
+          if (setupRes.ok) {
+            const setupJson = await setupRes.json();
+            setTwoFactorSetup({ secret: setupJson.secret, qrDataUrl: setupJson.qrDataUrl });
+          }
+        } else if (errJson?.code === "ADMIN_2FA_REQUIRED") {
+          setTwoFactorState("verify_required");
+        } else {
+          setForbidden(true);
+        }
         setLoading(false);
         return;
       }
+      setTwoFactorState("none");
+      setForbidden(false);
       const json = (await res.json()) as AdminOverview;
       applyAdminData(json);
     },
@@ -159,7 +179,20 @@ export default function AdminPage() {
       .then(async (res) => {
         if (!active) return;
         if (res.status === 403 || res.status === 401) {
-          setForbidden(true);
+          const errJson = await res.json().catch(() => ({}));
+          if (!active) return;
+          if (errJson?.code === "ADMIN_2FA_SETUP_REQUIRED") {
+            setTwoFactorState("setup_required");
+            const setupRes = await fetch("/api/admin/2fa/setup");
+            if (active && setupRes.ok) {
+              const setupJson = await setupRes.json();
+              setTwoFactorSetup({ secret: setupJson.secret, qrDataUrl: setupJson.qrDataUrl });
+            }
+          } else if (errJson?.code === "ADMIN_2FA_REQUIRED") {
+            setTwoFactorState("verify_required");
+          } else {
+            setForbidden(true);
+          }
           setLoading(false);
           return;
         }
@@ -173,6 +206,51 @@ export default function AdminPage() {
       active = false;
     };
   }, [applyAdminData]);
+
+  async function submitTwoFactorSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setTwoFactorBusy(true);
+    try {
+      const res = await fetch("/api/admin/2fa/enable", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: twoFactorCode.trim() }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error || "Invalid authenticator code", "error");
+        return;
+      }
+      setBackupCodes(json.backupCodes || []);
+      setTwoFactorCode("");
+      showToast("Admin 2FA enabled", "success");
+    } finally {
+      setTwoFactorBusy(false);
+    }
+  }
+
+  async function submitTwoFactorVerify(e: React.FormEvent) {
+    e.preventDefault();
+    setTwoFactorBusy(true);
+    try {
+      const res = await fetch("/api/auth/2fa/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: twoFactorCode.trim() }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error || "Invalid code", "error");
+        return;
+      }
+      setTwoFactorCode("");
+      setTwoFactorState("none");
+      setLoading(true);
+      await load(false);
+    } finally {
+      setTwoFactorBusy(false);
+    }
+  }
 
   async function saveConfig(testConnection = false) {
     setSaving(true);
@@ -370,6 +448,129 @@ export default function AdminPage() {
 
   if (loading) {
     return <AdminSkeleton />;
+  }
+
+  if (twoFactorState === "setup_required" || twoFactorState === "verify_required") {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="risx-panel p-6 sm:p-8 max-w-md w-full space-y-5">
+          <div className="flex items-center gap-2.5">
+            <Shield className="w-5 h-5" strokeWidth={1.5} style={{ color: "var(--primary)" }} />
+            <h1 className="text-lg font-medium">
+              {twoFactorState === "setup_required"
+                ? "Enable Admin Two-Factor Authentication"
+                : "Verify Admin Two-Factor Code"}
+            </h1>
+          </div>
+
+          {backupCodes ? (
+            <div className="space-y-4">
+              <p className="text-xs leading-relaxed" style={{ color: "var(--fg-2)" }}>
+                Save these one-time recovery codes in a secure password manager. They will not be shown again.
+              </p>
+              <div
+                className="grid grid-cols-2 gap-2 p-3 rounded-lg border font-mono text-xs"
+                style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)" }}
+              >
+                {backupCodes.map((c) => (
+                  <code key={c}>{c}</code>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(backupCodes.join("\n"));
+                    showToast("Backup codes copied", "success");
+                  }}
+                  className="px-4 h-9 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--card-2)" }}
+                >
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.5} /> Copy codes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBackupCodes(null);
+                    setTwoFactorState("none");
+                    setLoading(true);
+                    load(false);
+                  }}
+                  className="flex-1 risx-btn-primary h-9 rounded-lg text-xs font-medium cursor-pointer"
+                >
+                  Continue to Admin Panel
+                </button>
+              </div>
+            </div>
+          ) : twoFactorState === "setup_required" ? (
+            <form onSubmit={submitTwoFactorSetup} className="space-y-4">
+              <p className="text-xs leading-relaxed" style={{ color: "var(--fg-2)" }}>
+                Scan this QR code with Google Authenticator, Authy, or 1Password, then enter the 6-digit code.
+              </p>
+              {twoFactorSetup?.qrDataUrl && (
+                <div className="flex flex-col items-center gap-3">
+                  <div className="bg-white p-2.5 rounded-lg border" style={{ borderColor: "var(--border)" }}>
+                    <Image
+                      src={twoFactorSetup.qrDataUrl}
+                      alt="Admin 2FA QR Code"
+                      width={180}
+                      height={180}
+                      unoptimized
+                    />
+                  </div>
+                  <code
+                    className="px-3 py-1.5 rounded border text-xs font-mono select-all"
+                    style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)" }}
+                  >
+                    {twoFactorSetup.secret}
+                  </code>
+                </div>
+              )}
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                maxLength={6}
+                value={twoFactorCode}
+                onChange={(e) => setTwoFactorCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="Enter 6-digit code"
+                className="w-full px-3.5 h-10 rounded-lg border text-sm font-mono text-center tracking-[0.3em] outline-none"
+                style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)", color: "var(--fg)" }}
+              />
+              <button
+                type="submit"
+                disabled={twoFactorBusy || twoFactorCode.length !== 6}
+                className="w-full risx-btn-primary h-10 rounded-lg text-sm font-medium cursor-pointer"
+              >
+                {twoFactorBusy ? "Enabling..." : "Enable 2FA & Open Admin"}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={submitTwoFactorVerify} className="space-y-4">
+              <p className="text-xs leading-relaxed" style={{ color: "var(--fg-2)" }}>
+                Enter the 6-digit authenticator code (or a backup recovery code) to unlock the admin panel.
+              </p>
+              <input
+                type="text"
+                required
+                value={twoFactorCode}
+                onChange={(e) => setTwoFactorCode(e.target.value)}
+                placeholder="6-digit code or backup code"
+                className="w-full px-3.5 h-10 rounded-lg border text-sm font-mono outline-none"
+                style={{ backgroundColor: "var(--card-2)", borderColor: "var(--border)", color: "var(--fg)" }}
+              />
+              <button
+                type="submit"
+                disabled={twoFactorBusy}
+                className="w-full risx-btn-primary h-10 rounded-lg text-sm font-medium cursor-pointer"
+              >
+                {twoFactorBusy ? "Verifying..." : "Verify & Continue"}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    );
   }
 
   if (forbidden || !data) {

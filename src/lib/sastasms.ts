@@ -1,5 +1,6 @@
 import { getSystemConfig } from "./config";
-import { round2 } from "./currency";
+import { fromPaise, percentOfPaise, toPaise } from "./money";
+import { isValidPublicHttpsUrlSync } from "./ssrf";
 
 export interface UpstreamService {
   code: string;
@@ -132,13 +133,14 @@ export function applyMarkup(
   serviceCode?: string,
   serviceName?: string
 ): number {
-  const base = Number(upstreamPriceInr) || 0;
+  const basePaise = Math.max(0, toPaise(upstreamPriceInr));
   if (serviceCode !== undefined && !shouldApplyMarkup(serviceCode, serviceName)) {
-    return round2(base);
+    return fromPaise(basePaise);
   }
-  const pctAdded = base * (Math.max(0, markupPercent) / 100);
-  const added = Math.max(pctAdded, Math.max(0, minMarkupInr));
-  return round2(base + added);
+  const pctAddedPaise = percentOfPaise(basePaise, Math.max(0, markupPercent));
+  const minAddedPaise = Math.max(0, toPaise(minMarkupInr));
+  const addedPaise = Math.max(pctAddedPaise, minAddedPaise);
+  return fromPaise(basePaise + addedPaise);
 }
 
 export const POPULAR_SERVICE_CODES = [
@@ -224,7 +226,16 @@ async function callUpstreamJson<T>(
     return {
       ok: false,
       code: "UPSTREAM_NOT_CONFIGURED",
-      message: "SastaSMS upstream API key is not configured. Set it in Admin → Upstream API or .env.",
+      message: "Upstream SMS provider is not configured.",
+    };
+  }
+
+  const urlCheck = isValidPublicHttpsUrlSync(apiUrl);
+  if (!urlCheck.valid) {
+    return {
+      ok: false,
+      code: "UPSTREAM_INVALID_URL",
+      message: "Upstream API endpoint URL is invalid.",
     };
   }
 
@@ -245,6 +256,7 @@ async function callUpstreamJson<T>(
     const res = await fetch(url.toString(), {
       method: "GET",
       cache: "no-store",
+      redirect: "error",
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -265,7 +277,7 @@ async function callUpstreamJson<T>(
       return {
         ok: false,
         code: trimmed.split(":")[0] || "UPSTREAM_ERROR",
-        message: trimmed || `HTTP ${res.status}`,
+        message: trimmed.slice(0, 160) || `HTTP ${res.status}`,
       };
     }
 
@@ -305,11 +317,11 @@ async function callUpstreamJson<T>(
     }
 
     return { ok: true, data: parsed as unknown as T };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       code: "UPSTREAM_UNREACHABLE",
-      message: err instanceof Error ? err.message : "Failed to reach SastaSMS API",
+      message: "Failed to reach upstream SMS provider",
     };
   }
 }
@@ -426,7 +438,6 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
     country_name: string;
     flag?: string;
     price: number;
-    upstream_price: number;
     qty: number;
   }>;
   error?: string;
@@ -438,12 +449,11 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
   if (!cfg.effectiveUpstreamApiKey) {
     const baseSvc = FALLBACK_SERVICES.find((s) => s.code === service) ?? FALLBACK_SERVICES[0];
     const offers = Object.values(FALLBACK_COUNTRIES).map((c, idx) => {
-      const upstream = round2(baseSvc.price * (1 + (idx % 5) * 0.12));
+      const upstream = fromPaise(Math.round(toPaise(baseSvc.price) * (1 + (idx % 5) * 0.12)));
       return {
         country_code: c.code,
         country_name: c.name,
         flag: c.flag,
-        upstream_price: upstream,
         price: applyMarkup(upstream, cfg.markupPercent, cfg.minMarkupInr, service, baseSvc.name),
         qty: (12 - idx) * 45 + 150,
       };
@@ -451,7 +461,7 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
     return { configured: false, offers };
   }
 
-  const cacheKey = `offers:wa-tg-v2:${service}:${cfg.markupPercent}:${cfg.minMarkupInr}`;
+  const cacheKey = `offers:wa-tg-v3:${service}:${cfg.markupPercent}:${cfg.minMarkupInr}`;
   if (!forceRefresh) {
     const cached = getCached<
       Array<{
@@ -459,7 +469,6 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
         country_name: string;
         flag?: string;
         price: number;
-        upstream_price: number;
         qty: number;
       }>
     >(cacheKey);
@@ -483,7 +492,6 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
           country_name: string;
           flag?: string;
           price: number;
-          upstream_price: number;
           qty: number;
         }>
       >(cacheKey, true);
@@ -497,7 +505,6 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
       country_name: string;
       flag?: string;
       price: number;
-      upstream_price: number;
       qty: number;
     }> = [];
 
@@ -511,7 +518,6 @@ export async function fetchServiceCountryOffers(service: string, forceRefresh = 
         country_code: countryCode,
         country_name: countryMeta?.name || `Country #${countryCode}`,
         flag: countryMeta?.flag,
-        upstream_price: upstream,
         price: applyMarkup(upstream, cfg.markupPercent, cfg.minMarkupInr, service, svcName),
         qty: Number(entry.count) ?? 0,
       });
@@ -543,7 +549,6 @@ export async function fetchUpstreamProviders(service: string, country: string) {
         {
           country_code: country,
           country_name: countryName,
-          upstream_price: baseSvc.price,
           price: applyMarkup(baseSvc.price, cfg.markupPercent, cfg.minMarkupInr, service, baseSvc.name),
           qty: 999,
           operator_ids: ["any", "provider_1", "provider_2"],
@@ -552,11 +557,11 @@ export async function fetchUpstreamProviders(service: string, country: string) {
     };
   }
 
-  const cacheKey = `providers:${service}:${country}:${cfg.markupPercent}:${cfg.minMarkupInr}`;
+  const cacheKey = `providers:v2:${service}:${country}:${cfg.markupPercent}:${cfg.minMarkupInr}`;
   const cached = getCached<{
     ok: true;
     configured: true;
-    providers: Array<UpstreamProviderCountry & { upstream_price: number }>;
+    providers: UpstreamProviderCountry[];
   }>(cacheKey);
   if (cached) return cached;
 
@@ -576,7 +581,6 @@ export async function fetchUpstreamProviders(service: string, country: string) {
     const svcName = servicesRes.services.find((s) => s.code === service)?.name;
     const providers = (res.data.countries || []).map((p) => ({
       ...p,
-      upstream_price: p.price,
       price: applyMarkup(p.price, cfg.markupPercent, cfg.minMarkupInr, service, svcName),
     }));
 

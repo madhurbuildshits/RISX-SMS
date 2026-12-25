@@ -1,17 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
+import { requireAdminSession } from "@/lib/auth";
 import { getSystemConfig } from "@/lib/config";
+import { decimalToNumber, round2 } from "@/lib/money";
 import { prisma } from "@/lib/prisma";
 import { fetchUpstreamBalance } from "@/lib/sastasms";
 
 export async function GET(request: NextRequest) {
-  const user = await getSessionUser();
-  if (!user || user.role !== "ADMIN") {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  }
+  const adminCheck = await requireAdminSession();
+  if (!adminCheck.ok) return adminCheck.response;
 
   const checkBalance = request.nextUrl.searchParams.get("checkBalance") === "1";
-  const userSearch = (request.nextUrl.searchParams.get("userSearch") || "").trim();
+  const userSearch = (request.nextUrl.searchParams.get("userSearch") || "").trim().slice(0, 100);
   const userWhere = userSearch
     ? {
         OR: [
@@ -35,6 +34,7 @@ export async function GET(request: NextRequest) {
         name: true,
         email: true,
         role: true,
+        twoFactorEnabled: true,
         balance: true,
         createdAt: true,
         _count: { select: { orders: true } },
@@ -60,45 +60,56 @@ export async function GET(request: NextRequest) {
       : { ok: false, error: res.message };
   }
 
-  return NextResponse.json({
-    config: {
-      siteName: cfg.siteName,
-      upstreamApiUrl: cfg.upstreamApiUrl,
-      hasUpstreamApiKey: Boolean(cfg.effectiveUpstreamApiKey),
-      upstreamApiKeyMasked: cfg.effectiveUpstreamApiKey
-        ? `${cfg.effectiveUpstreamApiKey.slice(0, 6)}••••${cfg.effectiveUpstreamApiKey.slice(-4)}`
-        : "",
-      markupPercent: cfg.markupPercent,
-      minMarkupInr: cfg.minMarkupInr,
-      affiliatePercent: cfg.affiliatePercent,
-      upiId: cfg.upiId,
-      upiNote: cfg.upiNote,
-      cryptoAddress: cfg.cryptoAddress,
-      cryptoFeePercent: cfg.cryptoFeePercent,
-      supportTelegram: cfg.supportTelegram,
-      supportWhatsapp: cfg.supportWhatsapp,
-      supportEmail: cfg.supportEmail,
-      serviceNoticesJson: cfg.serviceNoticesJson,
-      hasTelegramBotToken: Boolean(cfg.effectiveTelegramBotToken),
-      telegramBotTokenMasked: cfg.effectiveTelegramBotToken
-        ? `${cfg.effectiveTelegramBotToken.slice(0, 6)}••••${cfg.effectiveTelegramBotToken.slice(-4)}`
-        : "",
-      telegramBotUsername: cfg.effectiveTelegramBotUsername,
-      telegramAdminIds: cfg.effectiveTelegramAdminIds.join(", "),
-      hasTelegramWebhookSecret: Boolean(cfg.effectiveTelegramWebhookSecret),
+  return NextResponse.json(
+    {
+      config: {
+        siteName: cfg.siteName,
+        upstreamApiUrl: cfg.upstreamApiUrl,
+        hasUpstreamApiKey: Boolean(cfg.effectiveUpstreamApiKey),
+        upstreamApiKeyMasked: cfg.effectiveUpstreamApiKey
+          ? `${cfg.effectiveUpstreamApiKey.slice(0, 6)}••••${cfg.effectiveUpstreamApiKey.slice(-4)}`
+          : "",
+        markupPercent: cfg.markupPercent,
+        minMarkupInr: cfg.minMarkupInr,
+        affiliatePercent: cfg.affiliatePercent,
+        upiId: cfg.upiId,
+        upiNote: cfg.upiNote,
+        cryptoAddress: cfg.cryptoAddress,
+        cryptoFeePercent: cfg.cryptoFeePercent,
+        supportTelegram: cfg.supportTelegram,
+        supportWhatsapp: cfg.supportWhatsapp,
+        supportEmail: cfg.supportEmail,
+        serviceNoticesJson: cfg.serviceNoticesJson,
+        hasTelegramBotToken: Boolean(cfg.effectiveTelegramBotToken),
+        telegramBotTokenMasked: cfg.effectiveTelegramBotToken
+          ? `${cfg.effectiveTelegramBotToken.slice(0, 6)}••••${cfg.effectiveTelegramBotToken.slice(-4)}`
+          : "",
+        telegramBotUsername: cfg.effectiveTelegramBotUsername,
+        telegramAdminIds: cfg.effectiveTelegramAdminIds.join(", "),
+        hasTelegramWebhookSecret: Boolean(cfg.effectiveTelegramWebhookSecret),
+      },
+      upstreamBalance,
+      stats: {
+        totalUsers,
+        pendingDeposits,
+        paidOrders: orderAgg._count.id,
+        grossRevenue: round2(decimalToNumber(orderAgg._sum.sellPrice ?? 0)),
+        upstreamCost: round2(decimalToNumber(orderAgg._sum.upstreamPrice ?? 0)),
+      },
+      deposits: deposits.map((d) => ({
+        ...d,
+        amount: decimalToNumber(d.amount),
+        feeAmount: decimalToNumber(d.feeAmount),
+      })),
+      users: users.map((u) => ({
+        ...u,
+        balance: decimalToNumber(u.balance),
+      })),
+      giftCodes: giftCodes.map((g) => ({
+        ...g,
+        amount: decimalToNumber(g.amount),
+      })),
     },
-    upstreamBalance,
-    stats: {
-      totalUsers,
-      pendingDeposits,
-      paidOrders: orderAgg._count.id,
-      grossRevenue: Math.round((orderAgg._sum.sellPrice ?? 0) * 100) / 100,
-      upstreamCost: Math.round((orderAgg._sum.upstreamPrice ?? 0) * 100) / 100,
-    },
-    deposits,
-    users,
-    giftCodes,
-  },
-  { headers: { "Cache-Control": "private, no-store" } }
+    { headers: { "Cache-Control": "private, no-store" } }
   );
 }

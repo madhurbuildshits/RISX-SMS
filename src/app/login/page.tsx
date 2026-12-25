@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Eye, EyeOff, ArrowLeft, LogIn, Sun, Moon } from "lucide-react";
+import { Eye, EyeOff, ArrowLeft, LogIn, Sun, Moon, ShieldCheck } from "lucide-react";
 import { BrandLogo } from "@/components/BrandLogo";
 import { useToast } from "@/components/ToastProvider";
 import { useTheme } from "@/components/ThemeProvider";
@@ -15,6 +15,8 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
+  const [requiresTwoFactor, setRequiresTwoFactor] = useState(false);
+  const [totpCode, setTotpCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -33,11 +35,40 @@ export default function LoginPage() {
         setError(data.error || "Login failed");
         return;
       }
+      if (data.requiresTwoFactor) {
+        setRequiresTwoFactor(true);
+        return;
+      }
       showToast("Signed in", "success");
-      router.push("/dashboard");
+      router.push(data.user?.requiresTwoFactorSetup ? "/admin" : "/dashboard");
       router.refresh();
     } catch {
       setError("Network error while logging in");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function onVerifyTwoFactor(e: React.FormEvent) {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      const res = await fetch("/api/auth/2fa/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: totpCode.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Invalid verification code");
+        return;
+      }
+      showToast("Signed in", "success");
+      router.push("/admin");
+      router.refresh();
+    } catch {
+      setError("Network error verifying 2FA code");
     } finally {
       setLoading(false);
     }
@@ -84,6 +115,50 @@ export default function LoginPage() {
               </div>
             )}
 
+            {requiresTwoFactor ? (
+              <form onSubmit={onVerifyTwoFactor} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium" style={{ color: "var(--fg-2)" }}>
+                    Admin two-factor authentication code
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    required
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                    placeholder="6-digit code or backup code"
+                    className="w-full px-3.5 h-10 rounded-lg border text-sm font-mono tracking-wider outline-none"
+                    style={{
+                      backgroundColor: "var(--card-2)",
+                      borderColor: "var(--border)",
+                      color: "var(--fg)",
+                    }}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full risx-btn-primary h-10 rounded-lg font-medium text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" strokeWidth={1.5} />
+                  {loading ? "Verifying" : "Verify & sign in"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequiresTwoFactor(false);
+                    setTotpCode("");
+                    setError("");
+                  }}
+                  className="w-full text-xs hover:underline cursor-pointer"
+                  style={{ color: "var(--muted)" }}
+                >
+                  Back to password sign in
+                </button>
+              </form>
+            ) : (
             <form onSubmit={onSubmit} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium" style={{ color: "var(--fg-2)" }}>
@@ -155,6 +230,7 @@ export default function LoginPage() {
                 {loading ? "Signing in" : "Log in"}
               </button>
             </form>
+            )}
 
             <div className="text-center text-sm pt-1" style={{ color: "var(--fg-2)" }}>
               No account yet?{" "}
